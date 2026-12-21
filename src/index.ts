@@ -73,7 +73,7 @@ async function processPull(client: GitHub, repo: string, number: number) {
         acknowledged = true
       })
       if (!result) return
-      body = payload(pr.head.sha, reviewer, key, result.review, result.files)
+      body = payload(pr.head.sha, reviewer, key, result.review, result.files, context.newCommentIds)
       if (preview) {
         console.log(JSON.stringify(body, null, 2))
         continue

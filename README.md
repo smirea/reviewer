@@ -2,7 +2,7 @@
 
 This Mac checks open, non-draft PRs in repositories owned by `smirea` and `smirea-ai` every minute. It uses those accounts' existing GitHub CLI logins and the local T3 Code server. New repos need no setup.
 
-Owners, members and collaborators enroll their PRs automatically. A comment, review or inline reply from any of them mentioning `@smirea` or `@smirea-ai` enrolls another author's PR. Pushes and human follow-ups trigger another review. Reviewer adds 👀 to the PR when starting and to each new human comment, including reviews and inline replies. Reviewer ignores its own output and bots. It posts a GitHub **COMMENT** review with inline findings and the model settings. It never approves, blocks or merges.
+Owners, members and collaborators enroll their PRs automatically. A comment, review or inline reply from any of them mentioning `@smirea` or `@smirea-ai` enrolls another author's PR. Pushes and human follow-ups trigger another review. Reviewer adds 👀 to the PR when starting and to each new human comment, including reviews and inline replies. Reviewer ignores its own output and bots. It posts a GitHub **COMMENT** review with a one-line verdict, model and effort. Findings go inline. Only direct questions in new comments get an answer. Test logs and work summaries stay out of the review. It never approves, blocks or merges.
 
 Reviews post as `smirea-ai`. If GitHub returns 404 because that login cannot see a private `smirea` repository, Reviewer posts as `smirea` with the same model label.
 

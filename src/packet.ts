@@ -20,8 +20,9 @@ export async function examine(client: GitHub, context: Context, reviewer: Review
     const data = [
       `${pr.html_url} at ${pr.head.sha}`,
       pr.title, pr.body,
-      "Discussion, oldest first",
+      "Discussion, oldest first. Only answer questions in comments marked new.",
       ...messages.map(m => JSON.stringify({
+        new: context.newCommentIds.includes(m.id),
         id: m.id, author: m.user?.login, path: m.path, line: m.line, replyTo: m.in_reply_to_id, body: m.body,
       })),
       `Diff (${files.length} files)`,

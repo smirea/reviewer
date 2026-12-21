@@ -43,7 +43,7 @@ interface Finding {
 }
 
 export interface Review {
-  summary: string
+  answers: { commentId: number, body: string }[]
   findings: Finding[]
 }
 
@@ -68,6 +68,7 @@ export function discussion(pr: Pull, comments: Message[], reviews: Message[], in
   return {
     eligible: pr.state === "open" && !pr.draft && enrolled,
     messages,
+    newCommentIds: human.filter(m => !lastReview || timestamp(m) > lastReview).map(m => m.id),
     // On first discovery acknowledge the invitation and fresh comments, not years of history.
     acknowledgements(started: string) {
       return human.filter(m =>
@@ -95,10 +96,15 @@ function changedLines(file: FilePatch) {
   return lines
 }
 
-export function payload(head: string, reviewer: Reviewer, key: string, review: Review, files: FilePatch[]) {
-  const options = Object.entries(reviewer.options ?? {}).map(([k,v]) => `${k}=${v}`)
+export function payload(head: string, reviewer: Reviewer, key: string, review: Review, files: FilePatch[], newCommentIds: number[]) {
+  const options = Object.entries(reviewer.options ?? {}).map(([k,v]) => k === "thought_level" ? v : `${k}=${v}`)
   const model = [reviewer.model, ...options].join(" · ")
-  const summary = [`**Reviewer · ${model}**`, review.summary.trim()]
+  const count = review.findings.length
+  const verdict = count ? `${count} finding${count === 1 ? "" : "s"}` : "No new findings"
+  const summary = [`**${verdict}** · ${model}`]
+  for (const answer of review.answers) {
+    if (newCommentIds.includes(answer.commentId)) summary.push(answer.body.trim())
+  }
   const lines = new Map(files.map(f => [f.filename, changedLines(f)]))
   const comments = []
   for (const {path, line, side, priority, body} of review.findings) {
@@ -110,7 +116,6 @@ export function payload(head: string, reviewer: Reviewer, key: string, review: R
       summary.push(`${path} (${side} ${line}) — ${text}`)
     }
   }
-  if (!review.summary.trim()) throw new Error("Empty review summary")
   summary.push(`<!-- reviewer:${key} -->`)
   return { event: "COMMENT", commit_id: head, body: summary.join("\n\n"), comments }
 }

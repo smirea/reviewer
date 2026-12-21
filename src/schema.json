@@ -1,9 +1,20 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["summary", "findings"],
+  "required": ["answers", "findings"],
   "properties": {
-    "summary": { "type": "string" },
+    "answers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["commentId", "body"],
+        "properties": {
+          "commentId": { "type": "integer" },
+          "body": { "type": "string", "minLength": 1, "maxLength": 240 }
+        }
+      }
+    },
     "findings": {
       "type": "array",
       "items": {
@@ -15,7 +26,7 @@
           "line": { "type": "integer" },
           "side": { "type": "string", "enum": ["LEFT", "RIGHT"] },
           "priority": { "type": "string", "enum": ["P0", "P1", "P2"] },
-          "body": { "type": "string" }
+          "body": { "type": "string", "minLength": 1, "maxLength": 400 }
         }
       }
     }

@@ -43,8 +43,8 @@ test("GitHub receives only changed lines on the correct side across hunks and th
   const files = [{filename:"a", status:"modified",patch:"@@ -2,3 +2,2 @@\n context\n-deleted\n-old\n+new\n@@ -30 +29 @@\n-old\n+new"}]
   const finding = {path:"a",line:4,side:"LEFT",priority:"P1",body:"bug"} as const
   const review = payload("abc",{provider:"test",model:"model"},"key",{
-    summary:"review", findings:[finding,{...finding,side:"RIGHT",line:29},{...finding,line:2,body:"misplaced"}],
-  },files)
+    answers:[], findings:[finding,{...finding,side:"RIGHT",line:29},{...finding,line:2,body:"misplaced"}],
+  },files,[])
   expect(review.comments.map(c => [c.line,c.side])).toEqual([[4,"LEFT"],[29,"RIGHT"]])
   expect(review.body).toContain("misplaced")
   expect(review.commit_id).toBe("abc")
@@ -59,4 +59,17 @@ test("Eyes acknowledge every new human comment and the invitation without reacti
   const receipt = {...message, id:10, user:{login:"smirea-ai",type:"User"},submitted_at:start,
     body:"<!-- reviewer:"+"a".repeat(64)+" -->"}
   expect(discussion(pr,[message,old,reply],[receipt],[inline]).acknowledgements(start)).toEqual(["reply"])
+})
+
+test("A review cannot publish a work report or an answer to an old comment", () => {
+  const report = "internal notes"
+  const review = {
+    summary: report,
+    findings: [],
+    answers: [{commentId: 1, body: "old answer"}, {commentId: 2, body: "new answer"}],
+  }
+  const result = payload("abc", {provider:"test",model:"model"}, "key", review, [], [2])
+  expect(result.body).not.toContain(report)
+  expect(result.body).not.toContain("old answer")
+  expect(result.body).toContain("new answer")
 })

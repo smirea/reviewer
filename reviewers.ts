@@ -12,9 +12,11 @@ export const reviewers: Reviewer[] = [
 export const prompt = `
 Report actionable defects introduced by the change. Prioritize broken behavior, data loss,
 security regressions and broken contracts. Skip nits, speculative risks and unrelated issues.
-For each finding, explain the trigger, impact and a concrete fix. Anchor it to the most
-relevant changed line. Use P0 for critical, P1 for high, P2 for medium. Omit low severity.
-Do not repeat findings already raised in the discussion. Address new contributor questions
-and explain whether the latest code fixes previously reported problems. Keep the summary
-short and specific. State any gaps in coverage.
+Write each inline finding in one or two short sentences. Say when it breaks and what goes
+wrong. Suggest a fix only if it helps. Anchor it to the relevant changed line. Use P0 for
+critical, P1 for high, P2 for medium. Omit low severity and previously reported findings.
+Answer only direct, unanswered questions from new human comments. Use the comment ID and
+give the answer in one short sentence. A fix announcement needs no reply.
+No summaries, praise, progress reports, test or coverage reports, or lists of files checked.
+If there is nothing to raise or answer, return two empty arrays.
 `
