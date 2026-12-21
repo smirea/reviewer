@@ -31,7 +31,15 @@ async function installAgent(label: string, plist: string, job: Record<string, un
   await Bun.$`plutil -convert xml1 -o ${plist} - < ${input}`
   const service = `${domain}/${label}`
   const loaded = await Bun.$`launchctl print ${service}`.quiet().nothrow()
-  if (loaded.exitCode === 0) await Bun.$`launchctl bootout ${service}`.quiet().nothrow()
+  if (loaded.exitCode === 0) {
+    await Bun.$`launchctl bootout ${service}`.quiet().nothrow()
+    // launchctl bootout tears down asynchronously; wait until unloaded before bootstrapping.
+    for (let i = 0; i < 25; i++) {
+      const still = await Bun.$`launchctl print ${service}`.quiet().nothrow()
+      if (still.exitCode !== 0) break
+      await Bun.sleep(200)
+    }
+  }
   await Bun.$`launchctl bootstrap ${domain} ${plist}`
 }
 
