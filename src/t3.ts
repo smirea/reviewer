@@ -47,10 +47,34 @@ or contact GitHub. The caller handles posting. Never expose secrets or local pat
 ${prompt}
 ${reviewer.prompt ?? ""}
 Return the review via the required structured output tool.`
-  const result = await Bun.$`t3 thread start ${project} ${brief} --title ${title} --provider ${reviewer.provider} --model ${reviewer.model} ${args} --output-schema ${join(project,"src/schema.json")} --wait --json`.quiet().nothrow()
-  if (!result.stdout.length) throw new Error(result.stderr.toString())
-  const { threadId, output, error } = result.json()
-  if (threadId) await groupThread(threadId)
-  if (result.exitCode || !output) throw new Error(error || result.stderr.toString() || "T3 returned no review")
+  const child = Bun.spawn([
+    "t3", "thread", "start", project, brief, "--title", title,
+    "--provider", reviewer.provider, "--model", reviewer.model, ...args,
+    "--output-schema", join(project, "src/schema.json"), "--wait", "--json",
+  ], { stdout: "pipe", stderr: "pipe", timeout: 30 * 60_000 })
+  const outputText = new Response(child.stdout).text()
+  const errorText = new Response(child.stderr).text()
+
+  // --wait only emits the ID at completion. Group active reviews as soon as they appear.
+  let grouped: string | undefined
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (await Promise.race([child.exited.then(() => true), Bun.sleep(2000).then(() => false)])) break
+    try {
+      const list: {title:string, threadId:string, group?:unknown}[] =
+        await Bun.$`t3 thread list --project ${project} --json`.json()
+      const thread = list.find(t => t.title === title && !t.group)
+      if (!thread) continue
+      await groupThread(thread.threadId)
+      grouped = thread.threadId
+      break
+    } catch (error) {
+      console.error("T3 group", error)
+    }
+  }
+  const [code, stdout, stderr] = await Promise.all([child.exited, outputText, errorText])
+  if (!stdout) throw new Error(stderr || "T3 ended without a response")
+  const { threadId, output, error } = JSON.parse(stdout)
+  if (threadId && threadId !== grouped) await groupThread(threadId)
+  if (code || !output) throw new Error(error || stderr || "T3 returned no review")
   return output
 }

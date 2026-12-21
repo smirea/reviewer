@@ -1,17 +1,22 @@
-<!--
-Agents: this README is the scaffold's placeholder. Once the project is fleshed out, rewrite it for this project: what it is, how to run it, and the few things a newcomer must know. Keep it short, move component details into nested READMEs, and delete this comment.
--->
+# Reviewer
 
-# reviewer
+This Mac checks open, non-draft PRs in repositories owned by `smirea` and `smirea-ai` every minute. It uses those accounts' existing GitHub CLI logins and the local T3 Code server. New repos need no setup.
 
-Created on 2026-12-21 with [setup-new-app](https://github.com/smirea/scripts/tree/master/src/setup-new-app) (`--type node`). `.github/CI.md` describes the CI checks.
+Owners, members and collaborators enroll their PRs automatically. A comment, review or inline reply from any of them mentioning `@smirea` or `@smirea-ai` enrolls another author's PR. Pushes and human follow-ups trigger another review. Reviewer ignores its own output and bots. It posts a GitHub **COMMENT** review with inline findings and the model settings. It never approves, blocks or merges.
 
-Bun + TypeScript.
+Reviews post as `smirea-ai`. If GitHub returns 404 because that login cannot see a private `smirea` repository, Reviewer posts as `smirea` with the same model label.
 
-```sh
-bun install     # also installs the git hooks
-bun run dev     # runs src/index.ts and restarts on change
-bun run build   # bundles into dist/
-```
+Edit [reviewers.ts](reviewers.ts) to change the shared prompt or add reviewers with individual prompts and model options. Each entry runs in its own T3 thread in the **reviewer** group. The default is Gemini 4 Neon at high effort. T3 reads GitHub's PR description, human discussion and file patches. It gets no checkout. Binary and oversized files can lack patches. Read-only behavior is requested in the prompt and the T3 project determines actual tool permissions.
 
-`AGENTS.md` lists the stack and conventions.
+## Running locally
+
+Use Bun, both GitHub CLI logins, and a running T3 Code with thread groups enabled and this folder added as a project.
+
+- `bun install` installs the development tools.
+- `bun run scan` lists eligibility without starting reviews.
+- `bun run preview https://github.com/smirea/REPO/pull/123` runs the configured reviewers and prints the GitHub payload without posting.
+- `bun run service install` installs and starts the login agent on this Mac. This includes existing eligible PRs.
+- `bun run service status` shows launchd status. See `~/Library/Logs/reviewer.log` for deliveries and errors.
+- `bun run service remove` unloads the login agent.
+
+The agent launches from this checkout. Settings reload on its next launch. Reviews are pinned to a commit and discussion, with a hidden receipt on GitHub for deduplication. The ignored `.cache` directory holds temporary review inputs, scan state and undelivered drafts. A later scan retries failures.

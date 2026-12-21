@@ -8,8 +8,11 @@
     "lint:ci": "oxlint",
     "typecheck": "bun check",
     "test": "bun test --pass-with-no-tests",
-    "dev": "bun --watch src/index.ts",
-    "build": "bun build src/index.ts --target bun --outdir dist"
+    "build": "bun build src/index.ts --target bun --outdir dist",
+    "scan": "bun src/index.ts scan",
+    "preview": "bun src/index.ts preview",
+    "start": "bun src/index.ts run",
+    "service": "bun scripts/service.ts"
   },
   "devDependencies": {
     "@types/bun": "^1.5.0",
