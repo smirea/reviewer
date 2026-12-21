@@ -117,12 +117,25 @@ interface ReviewJob {
 }
 
 const active = new Set<string>()
+const activeSteers = new Map<string, () => Promise<boolean>>()
 const queued = new Map<string, ReviewJob>()
 const dirty = new Map<string, ReviewJob>()
 
 function enqueueReview(job: ReviewJob) {
   const prKey = `${job.repo}#${job.number}`
   if (active.has(prKey)) {
+    const steer = activeSteers.get(prKey)
+    if (steer) {
+      void steer()
+        .then(steered => {
+          if (!steered) dirty.set(prKey, job)
+        })
+        .catch(error => {
+          console.error(new Date().toISOString(), prKey, "Steer failed; queueing follow-up:", error)
+          dirty.set(prKey, job)
+        })
+      return
+    }
     dirty.set(prKey, job)
     if (app) {
       const client = app.forInstallation(job.installationId, job.account)
@@ -145,7 +158,7 @@ function drain() {
     queued.delete(prKey)
     active.add(prKey)
     const client = app.forInstallation(job.installationId, job.account)
-    void processPull(client, job.repo, job.number)
+    void processPull(client, job.repo, job.number, job)
       .then(() => {
         if (job.stamp) remember.run(prKey, job.stamp, Date.now() + 30 * 60_000)
       })
@@ -154,6 +167,7 @@ function drain() {
         if (job.stamp) remember.run(prKey, job.stamp, Date.now() + 5 * 60_000)
       })
       .finally(() => {
+        activeSteers.delete(prKey)
         active.delete(prKey)
         const followUp = dirty.get(prKey)
         if (followUp) {
@@ -249,7 +263,8 @@ async function resolveReviewers(
   return selected
 }
 
-async function processPull(client: GitHub, repo: string, number: number) {
+async function processPull(client: GitHub, repo: string, number: number, job?: ReviewJob) {
+  const prKey = `${repo}#${number}`
   const context = await client.load(repo, number)
   const { pr, eligible, event, receipts } = context
   if (command === "scan") {
@@ -267,15 +282,41 @@ async function processPull(client: GitHub, repo: string, number: number) {
   if (!preview && !receipts.size) await ensureAcknowledged()
   const chosen = await resolveReviewers(client, repo, number, context, preview)
   for (const reviewer of chosen) {
-    const key = digest([event, reviewer])
+    let targetContext = context
+    let key = digest([event, reviewer])
     if (!preview && receipts.has(key)) continue
     const draft = db.query<{ body: string }, [string]>("SELECT body FROM drafts WHERE key=?").get(key)
     let body
     if (draft) body = JSON.parse(draft.body)
     else {
       log("Reviewing", pr.html_url, reviewer.model, pr.head.sha)
-      const result = await examine(client, repo, context, reviewer, preview, ensureAcknowledged)
-      body = payload(pr.head.sha, reviewer, key, result.review, result.files, context.hasNewDiscussion, result.screenshots)
+      let result
+      try {
+        result = await examine(client, repo, context, reviewer, preview, {
+          onStart: ensureAcknowledged,
+          onAcknowledge: nextContext => acknowledge(client, nextContext),
+          onRegisterSteer: preview ? undefined : notify => activeSteers.set(prKey, notify),
+          onSteered: (nextContext, kind) => log("Steered", nextContext.pr.html_url, reviewer.model, kind),
+        })
+      } finally {
+        activeSteers.delete(prKey)
+      }
+      if (!result.steeredComplete) {
+        log("Steer arrived after active turn finished; queueing follow-up", pr.html_url)
+        if (job) dirty.set(prKey, job)
+        continue
+      }
+      targetContext = result.context
+      key = digest([targetContext.event, reviewer])
+      body = payload(
+        targetContext.pr.head.sha,
+        reviewer,
+        key,
+        result.review,
+        result.files,
+        targetContext.hasNewDiscussion,
+        result.screenshots,
+      )
       if (preview) {
         console.log(JSON.stringify(body, null, 2))
         continue
@@ -284,17 +325,20 @@ async function processPull(client: GitHub, repo: string, number: number) {
       db.run("INSERT OR REPLACE INTO drafts VALUES (?, ?)", [key, JSON.stringify(body)])
     }
     const current = await client.load(repo, number)
-    if (current.eligible && current.event === event && !current.receipts.has(key)) {
+    if (current.eligible && current.event === targetContext.event && !current.receipts.has(key)) {
       try {
-        await client.request(context.path + "/reviews", body)
-        log("Reviewed", pr.html_url, app?.botLogin ?? client.account, reviewer.model, body.event, body.comments.length, "inline")
+        await client.request(targetContext.path + "/reviews", body)
+        log("Reviewed", targetContext.pr.html_url, app?.botLogin ?? client.account, reviewer.model, body.event, body.comments.length, "inline")
       } catch (error) {
         if (error instanceof HttpError && error.status >= 400 && error.status < 500 && error.status !== 429) {
           db.run("DELETE FROM drafts WHERE key=?", [key])
         }
         throw error
       }
-    } else log("Skipping stale or delivered review", pr.html_url)
+    } else {
+      log("Skipping stale or delivered review", targetContext.pr.html_url)
+      if (job && current.eligible && current.event !== targetContext.event) dirty.set(prKey, job)
+    }
     db.run("DELETE FROM drafts WHERE key=?", [key])
   }
 }

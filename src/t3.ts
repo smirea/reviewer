@@ -97,7 +97,7 @@ async function threads(): Promise<Thread[]> {
   return Bun.$`t3 thread list --project ${project} --json`.json()
 }
 
-// Reuse an earlier review thread for follow-ups on the exact same commit.
+// Reuse the PR's persistent review thread across commits and follow-up comments.
 async function previousThread(title: string, reviewer: Reviewer) {
   if (title.endsWith(" · preview")) return
   const thread = (await threads()).find(t =>
@@ -107,6 +107,42 @@ async function previousThread(title: string, reviewer: Reviewer) {
     !t.waitingForInput
   )
   return thread?.threadId
+}
+
+const ACTIVE_RUN_STATUSES = new Set(["preparing", "starting", "running", "waiting"])
+
+export async function steerThread(threadId: string, text: string): Promise<string | undefined> {
+  const projection = await rpc<{ runs?: { id: string, status: string }[] }>(
+    "orchestration.getThreadProjection",
+    { threadId },
+  )
+  const activeRun = projection.runs?.findLast(r => ACTIVE_RUN_STATUSES.has(r.status))
+  if (!activeRun) return undefined
+  const messageId = crypto.randomUUID()
+  await rpc("orchestration.dispatchCommand", {
+    type: "message.dispatch",
+    commandId: crypto.randomUUID(),
+    threadId,
+    messageId,
+    text,
+    attachments: [],
+    createdBy: "user",
+    creationSource: "server",
+    deliveryIntent: "steer",
+    dispatchMode: { type: "steer_active", targetRunId: activeRun.id },
+  })
+  return messageId
+}
+
+// Verify every dispatched steer joined the active run rather than spilling into a separate run.
+export async function steerJoinedRun(threadId: string, messageIds: string[]): Promise<boolean> {
+  if (!messageIds.length) return true
+  const projection = await rpc<{ runs?: { userMessageId?: string }[] }>(
+    "orchestration.getThreadProjection",
+    { threadId },
+  )
+  const separate = new Set(projection.runs?.map(r => r.userMessageId).filter(Boolean))
+  return messageIds.every(id => !separate.has(id))
 }
 
 function sleep(ms: number) {
@@ -126,14 +162,18 @@ export async function runReview(
   input: string,
   worktree: string,
   shotsDir: string,
-): Promise<Review> {
+  headSha: string,
+  onThread?: (threadId: string) => void,
+): Promise<{ review: Review, threadId?: string }> {
   await ensureProject()
   const args = Object.entries(reviewer.options ?? {}).flatMap(([k, v]) => ["--option", `${k}=${v}`])
-  const brief = `Review this GitHub pull request. Read the review packet at ${JSON.stringify(input)}
+  const brief = `Review this GitHub pull request at commit ${headSha}. Read the review packet at ${JSON.stringify(input)}
 for the PR description, discussion and diff.
 An isolated checkout of the PR commit is at ${JSON.stringify(worktree)}. Read its AGENTS.md and
 inspect the surrounding architecture, callers, guards and tests there before reporting a defect;
 running local tests is optional.
+If a follow-up update steers you mid-turn with new commits or human comments, incorporate them and
+base your final structured output on the latest commit and updated review packet.
 If the PR has a significant UI change that warrants visual testing, save screenshots as PNG files
 directly inside ${JSON.stringify(shotsDir)}, visually inspect every screenshot image yourself,
 list them in screenshots, and clean up any dev servers, preview tabs or simulator sessions you
@@ -146,6 +186,7 @@ ${prompt}
 ${reviewer.prompt ?? ""}
 Return the review via the structured output tool.`
   const prior = await previousThread(title, reviewer)
+  if (prior) onThread?.(prior)
   const command = prior ? ["send", prior, brief] : [
     "start", project, brief, "--title", title,
     "--provider", reviewer.provider, "--model", reviewer.model, ...args,
@@ -157,10 +198,10 @@ Return the review via the structured output tool.`
   const outputText = new Response(child.stdout).text()
   const errorText = new Response(child.stderr).text()
 
-  // --wait only emits the ID at completion. Group active reviews as soon as they appear.
+  // --wait only emits the ID at completion. Find & group new review threads quickly so live steers can reach them.
   let grouped = prior
-  for (let attempt = 0; !grouped && attempt < 3; attempt++) {
-    const waiter = sleep(2000)
+  for (let attempt = 0; !grouped && attempt < 12; attempt++) {
+    const waiter = sleep(500)
     const exited = await Promise.race([child.exited.then(() => true), waiter.promise])
     waiter.cancel()
     if (exited) break
@@ -169,6 +210,7 @@ Return the review via the structured output tool.`
       if (!thread) continue
       await groupThread(thread.threadId)
       grouped = thread.threadId
+      onThread?.(thread.threadId)
       break
     } catch (error) {
       console.error("T3 group", error)
@@ -185,7 +227,7 @@ Return the review via the structured output tool.`
     }).catch(reason => console.error("T3 settlement", reason))
   }
   if (code || !output) throw new Error(error || stderr || "T3 returned no review")
-  return output
+  return { review: output, threadId: threadId ?? grouped }
 }
 
 export async function selectReviewer(title: string, input: string): Promise<{ reviewer: ReviewerId, reason: string }> {

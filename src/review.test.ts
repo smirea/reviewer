@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { reviewers } from "../reviewers"
-import { discussion, inferPriorReviewers, payload, type Message, type Pull } from "./review"
+import { discussion, inferPriorReviewers, payload, steerMessage, type Message, type Pull } from "./review"
 
 const pr: Pull = {
   node_id: "pr", number: 1, title: "", body: null, html_url: "https://github.com/me/app/pull/1",
@@ -142,4 +142,26 @@ test("Clean reviews approve, findings request changes, and non-approving answers
   expect(review.comments).toEqual([])
   expect(review.body).toStartWith("**1 finding** · model\n\n**[P1]** Reuse existing sync client instead of adding a parallel one.")
   expect(review.body).toContain("**Settings [mobile]**\n![Settings [mobile\\]](https://github.com/user-attachments/assets/123)")
+})
+
+test("Mid-review steer messages carry only changed commits and new or edited human comments", () => {
+  const existing: Message = { ...message, id: 1, body: "Initial note" }
+  expect(steerMessage({ sha: "aaa1111", human: [existing] }, { sha: "aaa1111", human: [existing] }, "/wt", "/pkt.md"))
+    .toBeUndefined()
+
+  const commitOnly = steerMessage({ sha: "aaa1111", human: [existing] }, { sha: "bbb2222", human: [existing] }, "/wt", "/pkt.md")!
+  expect(commitOnly).toContain("bbb2222")
+  expect(commitOnly).not.toContain("Initial note")
+
+  const reply: Message = { ...message, id: 2, body: "Fixed in latest push", path: "src/app.ts", line: 12 }
+  const both = steerMessage(
+    { sha: "aaa1111", human: [existing] },
+    { sha: "bbb2222", human: [existing, reply] },
+    "/wt",
+    "/pkt.md",
+  )!
+  expect(both).toContain("bbb2222")
+  expect(both).toContain("src/app.ts:12")
+  expect(both).toContain("Fixed in latest push")
+  expect(both).not.toContain("Initial note")
 })

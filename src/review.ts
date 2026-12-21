@@ -144,6 +144,7 @@ export function discussion(pr: Pull, comments: Message[], reviews: Message[], in
   return {
     eligible: pr.state === "open" && !pr.draft && enrolled,
     messages,
+    human,
     lastReview,
     newCommentIds,
     hasNewDiscussion: !lastReview || newCommentIds.size > 0,
@@ -222,4 +223,32 @@ export function payload(
   }
   summary.push(`<!-- reviewer:${key} -->`)
   return { event, commit_id: head, body: summary.join("\n\n"), comments }
+}
+
+export function steerMessage(
+  prev: { sha: string, human: Message[] },
+  next: { sha: string, human: Message[] },
+  worktree: string,
+  inputPath: string,
+): string | undefined {
+  const parts: string[] = []
+  if (next.sha !== prev.sha) {
+    parts.push(
+      `New commit pushed (${next.sha.slice(0, 7)}, full SHA ${next.sha}). The worktree at ${JSON.stringify(worktree)} has been checked out to this commit and the review packet at ${JSON.stringify(inputPath)} now contains the updated diff and discussion. Re-check against the new commit and anchor inline findings to the updated diff.`,
+    )
+  }
+  const prevBodies = new Map(prev.human.map(m => [m.id, m.body ?? ""]))
+  const fresh = next.human.filter(m => !prevBodies.has(m.id) || prevBodies.get(m.id) !== (m.body ?? ""))
+  if (fresh.length) {
+    const formatted = fresh.map(m => {
+      const location = m.path ? ` on ${m.path}${m.line ? `:${m.line}` : ""}` : ""
+      return `### @${m.user?.login ?? "unknown"}${location}\n${(m.body ?? "").trim()}`
+    }).join("\n\n")
+    parts.push(`New human comment(s) on the PR:\n\n${formatted}`)
+  }
+  if (!parts.length) return undefined
+  parts.push(
+    `The review packet at ${JSON.stringify(inputPath)} has been updated. Incorporate this into your current review and return your final review via the structured output tool.`,
+  )
+  return parts.join("\n\n")
 }
