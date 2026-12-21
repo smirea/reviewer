@@ -6,7 +6,7 @@ import { runReview } from "./t3"
 import { checkout } from "./checkout"
 import type { Reviewer } from "../reviewers"
 
-export async function examine(client: GitHub, context: Context, reviewer: Reviewer, preview: boolean) {
+export async function examine(client: GitHub, context: Context, reviewer: Reviewer, preview: boolean, onStart: () => Promise<void>) {
   const { pr, path, messages } = context
   const files = await client.pages<FilePatch>(path + "/files")
   const latest = await client.request<typeof pr>(path)
@@ -34,6 +34,7 @@ export async function examine(client: GitHub, context: Context, reviewer: Review
     const title = `${label} · ${reviewer.model} · ${pr.head.sha.slice(0,7)}${preview ? " · preview" : ""}`
     const tree = await checkout(pr)
     try {
+      await onStart()
       const review = await runReview(reviewer, title, input, tree.path)
       return { files, review }
     } finally {

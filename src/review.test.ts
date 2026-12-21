@@ -2,12 +2,12 @@ import { expect, test } from "bun:test"
 import { discussion, payload, type Message, type Pull } from "./review"
 
 const pr: Pull = {
-  number: 1, title: "", body: null, html_url: "https://github.com/me/app/pull/1",
+  node_id: "pr", number: 1, title: "", body: null, html_url: "https://github.com/me/app/pull/1",
   author_association: "NONE", draft: false, state: "open", head: {sha:"abc"}, changed_files: 1,
 }
 
 const message: Message = {
-  id: 1, user: {login:"me",type:"User"}, author_association:"COLLABORATOR", body:"@smirea-ai please review",
+  node_id: "mention", id: 1, user: {login:"me",type:"User"}, author_association:"COLLABORATOR", body:"@smirea-ai please review",
 }
 
 test("Only owners, members and collaborators can enroll a PR by opening it or mentioning either account", () => {
@@ -48,4 +48,15 @@ test("GitHub receives only changed lines on the correct side across hunks and th
   expect(review.comments.map(c => [c.line,c.side])).toEqual([[4,"LEFT"],[29,"RIGHT"]])
   expect(review.body).toContain("misplaced")
   expect(review.commit_id).toBe("abc")
+})
+
+test("Eyes acknowledge every new human comment and the invitation without reacting to old discussion or Reviewer", () => {
+  const old = {...message, node_id:"old", id:2, updated_at:"2026-02-01", body:"Older comment"}
+  const reply = {...old, node_id:"reply", id:3, updated_at:"2026-02-03"}
+  const inline = {...reply,node_id:"inline",id:4,pull_request_review_id:10}
+  const start = "2026-02-02"
+  expect(discussion(pr,[message,old,reply],[],[inline]).acknowledgements(start)).toEqual(["mention","reply","inline"])
+  const receipt = {...message, id:10, user:{login:"smirea-ai",type:"User"},submitted_at:start,
+    body:"<!-- reviewer:"+"a".repeat(64)+" -->"}
+  expect(discussion(pr,[message,old,reply],[receipt],[inline]).acknowledgements(start)).toEqual(["reply"])
 })

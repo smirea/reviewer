@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite"
-import { mkdirSync } from "node:fs"
+import { mkdirSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { reviewers, prompt } from "../reviewers"
 import { HttpError, login, type Context, type GitHub } from "./github"
@@ -18,22 +18,35 @@ const [owner, ai] = await Promise.all([login("smirea"), login("smirea-ai")])
 const accounts = [owner, ai]
 const cache = join(import.meta.dir, "../.cache")
 mkdirSync(cache, {recursive:true, mode:0o700})
-const db = new Database(command === "run" ? join(cache,"state.sqlite") : ":memory:")
+const storage = join(cache,"state.sqlite")
+const db = new Database(command === "run" ? storage : ":memory:")
+const started = command === "run" ? statSync(storage).birthtime.toISOString() : ""
 db.run("CREATE TABLE IF NOT EXISTS scans (pr TEXT PRIMARY KEY, stamp TEXT, until_ms INTEGER)")
 db.run("CREATE TABLE IF NOT EXISTS drafts (key TEXT PRIMARY KEY, body TEXT)")
 const recent = db.query("SELECT 1 FROM scans WHERE pr=? AND stamp=? AND until_ms>?")
 const remember = db.query("INSERT OR REPLACE INTO scans VALUES (?, ?, ?)")
 const log = (...values: unknown[]) => console.log(new Date().toISOString(), ...values)
 
-async function publish(client: GitHub, context: Context, body: unknown) {
-  const path = context.path + "/reviews"
+async function asReviewer(client: GitHub, send: (account: GitHub) => Promise<unknown>) {
   try {
-    await ai.request(path, body)
+    await send(ai)
     return ai.account
   } catch (error) {
     if (!(error instanceof HttpError && error.status === 404 && client !== ai)) throw error
-    await client.request(path, body)
+    await send(client)
     return client.account
+  }
+}
+
+async function acknowledge(client: GitHub, context: Context) {
+  if (command !== "run" || !context.eligible) return
+  // GitHub stores one reaction per account, subject and emoji, including across retries.
+  for (const id of [context.pr.node_id, ...context.acknowledgements(started)]) {
+    try {
+      await asReviewer(client, sender => sender.eyes(id))
+    } catch (error) {
+      console.error("Unable to react", context.pr.html_url, error)
+    }
   }
 }
 
@@ -46,6 +59,7 @@ async function processPull(client: GitHub, repo: string, number: number) {
   }
   const preview = command === "preview"
   if (!eligible && !preview) return
+  let acknowledged = false
   for (const reviewer of reviewers) {
     const key = digest([event, reviewer])
     if (!preview && receipts.has(key)) continue
@@ -54,7 +68,10 @@ async function processPull(client: GitHub, repo: string, number: number) {
     if (draft) body = JSON.parse(draft.body)
     else {
       log("Reviewing", pr.html_url, reviewer.model, pr.head.sha)
-      const result = await examine(client, context, reviewer, preview)
+      const result = await examine(client, context, reviewer, preview, async () => {
+        if (!acknowledged) await acknowledge(client, context)
+        acknowledged = true
+      })
       if (!result) return
       body = payload(pr.head.sha, reviewer, key, result.review, result.files)
       if (preview) {
@@ -66,14 +83,14 @@ async function processPull(client: GitHub, repo: string, number: number) {
     }
     const current = await client.load(repo, number)
     if (current.eligible && current.event === event && !current.receipts.has(key)) {
-      const account = await publish(client, context, body)
+      const account = await asReviewer(client, sender => sender.request(context.path + "/reviews", body))
       log("Reviewed", pr.html_url, account, reviewer.model, body.comments.length, "inline")
     } else log("Skipping stale or delivered review", pr.html_url)
     db.run("DELETE FROM drafts WHERE key=?",[key])
   }
 }
 
-const active = new Set<string>()
+const active = new Map<string, string>()
 async function scan(client: GitHub) {
   const queue = await client.search()
   const worker = async () => {
@@ -83,9 +100,17 @@ async function scan(client: GitHub) {
       const {repository:{nameWithOwner:repo}, number} = candidate
       const pr = `${repo}#${number}`
       const stamp = digest([candidate,reviewers])
-      if (active.has(pr) || recent.get(pr,stamp,Date.now())) continue
+      if (active.has(pr)) {
+        // Acknowledge a reply even when the previous turn is still working.
+        if (active.get(pr) !== stamp) {
+          active.set(pr, stamp)
+          await acknowledge(client, await client.load(repo, number))
+        }
+        continue
+      }
+      if (recent.get(pr,stamp,Date.now())) continue
       if (active.size >= 4) break
-      active.add(pr)
+      active.set(pr, stamp)
       try {
         await processPull(client,repo,number)
         // Reconcile periodically even if GitHub's search index misses an edited comment.

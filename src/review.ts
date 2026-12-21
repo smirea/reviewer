@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import type { Reviewer } from "../reviewers"
 
 export interface Message {
+  node_id: string
   id: number
   user: { login: string, type: string } | null
   body: string | null
@@ -15,6 +16,7 @@ export interface Message {
 }
 
 export interface Pull {
+  node_id: string
   number: number
   title: string
   body: string | null
@@ -56,14 +58,22 @@ export function digest(value: unknown) {
 export function discussion(pr: Pull, comments: Message[], reviews: Message[], inline: Message[]) {
   const ours = reviews.filter(r => ["smirea", "smirea-ai"].includes(r.user?.login ?? "") && receipt.test(r.body ?? ""))
   const ids = new Set(ours.map(r => r.id))
+  const timestamp = (m: Message) => m.updated_at ?? m.submitted_at ?? ""
   const messages = [...comments, ...reviews, ...inline].filter(m => m.body?.trim() && m.user && m.user.type !== "Bot")
-    .sort((a,b) => (a.updated_at ?? a.submitted_at ?? "").localeCompare(b.updated_at ?? b.submitted_at ?? ""))
+    .sort((a,b) => timestamp(a).localeCompare(timestamp(b)))
   const human = messages.filter(m => !ours.includes(m) && !ids.has(m.pull_request_review_id ?? -1))
-  const enrolled = trusted(pr.author_association) || ours.length > 0 ||
-    human.some(m => trusted(m.author_association) && mention.test(m.body!))
+  const invited = (m: Message) => trusted(m.author_association) && mention.test(m.body!)
+  const enrolled = trusted(pr.author_association) || ours.length > 0 || human.some(invited)
+  const lastReview = ours.map(timestamp).sort().at(-1)
   return {
     eligible: pr.state === "open" && !pr.draft && enrolled,
     messages,
+    // On first discovery acknowledge the invitation and fresh comments, not years of history.
+    acknowledgements(started: string) {
+      return human.filter(m =>
+        timestamp(m) >= (lastReview ?? started) || (!lastReview && invited(m))
+      ).map(m => m.node_id)
+    },
     event: digest([pr.html_url, pr.head.sha, human.map(m => [m.id, m.body, m.updated_at])]),
     receipts: new Set(ours.map(r => r.body!.match(receipt)![1])),
   }

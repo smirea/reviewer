@@ -65,7 +65,16 @@ export async function login(account: string) {
     return {path, pr, ...discussion(pr, comments, reviews.filter(r => r.submitted_at), inline)}
   }
 
-  return { request, pages, search, load, account }
+  async function eyes(id: string) {
+    const result = await request<{errors?: {type:string, message:string}[]}>("graphql", {
+      query: "mutation($id:ID!){addReaction(input:{subjectId:$id,content:EYES}){reaction{content}}}",
+      variables: { id },
+    })
+    const error = result.errors?.[0]
+    if (error) throw new HttpError(error.type === "NOT_FOUND" ? 404 : 400, error.message)
+  }
+
+  return { request, pages, search, load, account, eyes }
 }
 
 export class HttpError extends Error {
