@@ -3,11 +3,12 @@ import { timingSafeEqual } from "node:crypto"
 import { existsSync, mkdirSync, statSync } from "node:fs"
 import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import { prompt, reviewers } from "../reviewers"
+import { defaultReviewer, prompt, reviewers, selector, selectorPrompt, type Reviewer, type ReviewerId } from "../reviewers"
 import env from "./env"
 import { createApp, HttpError, login, readAppConfig, type AppConfig, type Context, type GitHub, type GitHubApp } from "./github"
 import { examine } from "./packet"
-import { digest, payload } from "./review"
+import { classificationInput, digest, inferPriorReviewers, payload, reviewerLabel } from "./review"
+import { selectReviewer } from "./t3"
 import { appManifest, exchangeManifestCode, isAllowedAccount, parseWebhook, setupPageHtml, verifySignature } from "./webhook"
 
 const MAX_CONCURRENT = 4
@@ -16,8 +17,15 @@ const [command, url] = Bun.argv.slice(2)
 if (!["scan", "preview", "serve", "setup"].includes(command) || (command === "preview") !== !!url) {
   throw new Error("Usage: bun src/index.ts serve | scan | preview <PR URL> | setup")
 }
-if (!prompt.trim() || !reviewers.length || reviewers.some(r => !r.provider.trim() || !r.model.trim())) {
-  throw new Error("Set a prompt and at least one provider and model in reviewers.ts")
+const configuredReviewers = Object.values(reviewers)
+if (
+  !prompt.trim() ||
+  !selectorPrompt.trim() ||
+  !configuredReviewers.length ||
+  !(defaultReviewer in reviewers) ||
+  [selector, ...configuredReviewers].some(r => !r.provider.trim() || !r.model.trim())
+) {
+  throw new Error("Set prompt, selectorPrompt, selector, defaultReviewer, and reviewers in reviewers.ts")
 }
 if ((command === "serve" || command === "preview") && !Bun.which("t3")) {
   throw new Error("Missing t3 on PATH")
@@ -32,6 +40,7 @@ const db = new Database(command === "serve" || command === "setup" ? storage : "
 db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
 db.run("CREATE TABLE IF NOT EXISTS scans (pr TEXT PRIMARY KEY, stamp TEXT, until_ms INTEGER)")
 db.run("CREATE TABLE IF NOT EXISTS drafts (key TEXT PRIMARY KEY, body TEXT)")
+db.run("CREATE TABLE IF NOT EXISTS pr_reviewers (pr TEXT PRIMARY KEY, family TEXT NOT NULL, reason TEXT NOT NULL, reviewers TEXT NOT NULL, decided_at TEXT NOT NULL)")
 const recent = db.query("SELECT 1 FROM scans WHERE pr=? AND stamp=? AND until_ms>?")
 const remember = db.query("INSERT OR REPLACE INTO scans VALUES (?, ?, ?)")
 const log = (...values: unknown[]) => console.log(new Date().toISOString(), ...values)
@@ -163,7 +172,7 @@ async function syncInstallation(installationId: number, account: string) {
   for (const candidate of candidates) {
     const repo = candidate.repository.nameWithOwner
     const prKey = `${repo}#${candidate.number}`
-    const stamp = digest([candidate, reviewers])
+    const stamp = digest([candidate, configuredReviewers])
     if (recent.get(prKey, stamp, Date.now())) continue
     enqueueReview({ installationId, account, repo, number: candidate.number, stamp })
   }
@@ -194,6 +203,52 @@ async function acknowledge(client: GitHub, context: Context) {
   }
 }
 
+async function resolveReviewers(
+  client: GitHub,
+  repo: string,
+  number: number,
+  context: Context,
+  preview: boolean,
+): Promise<Reviewer[]> {
+  if (!preview) {
+    const saved = db.query<{ reviewers: string }, [string]>("SELECT reviewers FROM pr_reviewers WHERE pr=?")
+      .get(context.pr.html_url)
+    if (saved) return JSON.parse(saved.reviewers) as Reviewer[]
+
+    const prior = inferPriorReviewers(context.priorBodies, configuredReviewers)
+    if (prior) {
+      db.run(
+        "INSERT OR REPLACE INTO pr_reviewers VALUES (?, ?, ?, ?, ?)",
+        [context.pr.html_url, "unknown", "recovered from prior review", JSON.stringify(prior), new Date().toISOString()],
+      )
+      return prior
+    }
+  }
+
+  let choice: { reviewer: ReviewerId, reason: string } = { reviewer: defaultReviewer, reason: "default fallback" }
+  try {
+    const commits = await client.commits(repo, number).catch(() => [])
+    const input = classificationInput(context.pr, commits, context.messages)
+    choice = await selectReviewer(`${repo} #${number}`, input)
+  } catch (error) {
+    console.error(new Date().toISOString(), "Reviewer selection failed, using default:", error)
+  }
+  const selected = [reviewers[choice.reviewer]]
+  log(
+    "Selected reviewer",
+    context.pr.html_url,
+    `${choice.reviewer} (${reviewerLabel(selected[0])})`,
+    `— ${choice.reason}`,
+  )
+  if (!preview) {
+    db.run(
+      "INSERT OR REPLACE INTO pr_reviewers VALUES (?, ?, ?, ?, ?)",
+      [context.pr.html_url, choice.reviewer, choice.reason, JSON.stringify(selected), new Date().toISOString()],
+    )
+  }
+  return selected
+}
+
 async function processPull(client: GitHub, repo: string, number: number) {
   const context = await client.load(repo, number)
   const { pr, eligible, event, receipts } = context
@@ -204,7 +259,14 @@ async function processPull(client: GitHub, repo: string, number: number) {
   const preview = command === "preview"
   if (!eligible && !preview) return
   let acknowledged = false
-  for (const reviewer of reviewers) {
+  const ensureAcknowledged = async () => {
+    if (!acknowledged) await acknowledge(client, context)
+    acknowledged = true
+  }
+  // Acknowledge right away if this is a brand-new PR before running the initial source classifier.
+  if (!preview && !receipts.size) await ensureAcknowledged()
+  const chosen = await resolveReviewers(client, repo, number, context, preview)
+  for (const reviewer of chosen) {
     const key = digest([event, reviewer])
     if (!preview && receipts.has(key)) continue
     const draft = db.query<{ body: string }, [string]>("SELECT body FROM drafts WHERE key=?").get(key)
@@ -212,10 +274,7 @@ async function processPull(client: GitHub, repo: string, number: number) {
     if (draft) body = JSON.parse(draft.body)
     else {
       log("Reviewing", pr.html_url, reviewer.model, pr.head.sha)
-      const result = await examine(client, repo, context, reviewer, preview, async () => {
-        if (!acknowledged) await acknowledge(client, context)
-        acknowledged = true
-      })
+      const result = await examine(client, repo, context, reviewer, preview, ensureAcknowledged)
       body = payload(pr.head.sha, reviewer, key, result.review, result.files, context.hasNewDiscussion)
       if (preview) {
         console.log(JSON.stringify(body, null, 2))

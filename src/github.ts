@@ -1,5 +1,5 @@
 import { createSign } from "node:crypto"
-import { discussion, type Message, type Pull } from "./review"
+import { discussion, type Commit, type Message, type Pull } from "./review"
 
 const api = "https://api.github.com/"
 
@@ -140,6 +140,10 @@ function makeClient(account: string, getToken: () => Promise<string>, appSlug?: 
     return { path, pr, ...discussion(pr, comments, reviews.filter(r => r.submitted_at), inline, appSlug) }
   }
 
+  async function commits(repo: string, number: number) {
+    return pages<Commit>(`repos/${repo}/pulls/${number}/commits`)
+  }
+
   async function eyes(id: string) {
     const result = await request<{ errors?: { type: string, message: string }[] }>("graphql", {
       query: "mutation($id:ID!){addReaction(input:{subjectId:$id,content:EYES}){reaction{content}}}",
@@ -149,7 +153,7 @@ function makeClient(account: string, getToken: () => Promise<string>, appSlug?: 
     if (error) throw new HttpError(error.type === "NOT_FOUND" ? 404 : 400, error.message)
   }
 
-  return { request, pages, search, load, account, getToken, eyes }
+  return { request, pages, search, load, commits, account, getToken, eyes }
 }
 
 export interface Installation {

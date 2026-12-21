@@ -34,6 +34,15 @@ export interface FilePatch {
   status: string
 }
 
+export interface Commit {
+  sha: string
+  commit: {
+    message: string
+    author?: { name?: string, email?: string } | null
+  }
+  author?: { login?: string } | null
+}
+
 interface Finding {
   path: string
   line: number
@@ -66,6 +75,37 @@ export function reviewerLabel(reviewer: Reviewer) {
   return [reviewer.name, reviewer.model, ...options].filter(Boolean).join(" · ")
 }
 
+export function inferPriorReviewers(priorBodies: string[], candidates: Reviewer[]) {
+  if (!priorBodies.length) return undefined
+  const headers = priorBodies.map(body => body.split("\n", 1)[0] ?? "")
+  const matched = candidates.filter(candidate => {
+    const label = reviewerLabel(candidate)
+    return headers.some(header => header.includes(`· ${label}`))
+  })
+  return matched.length ? matched : undefined
+}
+
+export function classificationInput(pr: Pull, commits: Commit[], messages: Message[]) {
+  const sections = [
+    `PR: ${pr.title}`,
+    pr.body?.trim() ? `Description:\n${pr.body.trim().slice(0, 4000)}` : "Description: (none)",
+  ]
+  if (commits.length) {
+    const lines = commits.slice(0, 50).map(c => {
+      const who = [c.author?.login, c.commit.author?.name].filter(Boolean).join(" / ")
+      return `- ${c.sha.slice(0, 7)}${who ? ` (${who})` : ""}: ${c.commit.message.trim()}`
+    })
+    sections.push(`Commits (${commits.length}):\n${lines.join("\n")}`)
+  }
+  if (messages.length) {
+    const lines = messages.slice(0, 30).map(m =>
+      `- @${m.user?.login ?? "unknown"}: ${m.body!.trim().slice(0, 600)}`,
+    )
+    sections.push(`Comments:\n${lines.join("\n")}`)
+  }
+  return sections.join("\n\n").slice(0, 24_000)
+}
+
 export function discussion(pr: Pull, comments: Message[], reviews: Message[], inline: Message[], appSlug?: string) {
   const ourLogins = new Set(["smirea", "smirea-ai"])
   if (appSlug) ourLogins.add(`${appSlug.toLowerCase()}[bot]`)
@@ -96,6 +136,7 @@ export function discussion(pr: Pull, comments: Message[], reviews: Message[], in
     },
     event: digest([pr.html_url, pr.head.sha, human.map(m => [m.id, m.body, m.updated_at])]),
     receipts: new Set(ours.map(r => r.body!.match(receipt)![1])),
+    priorBodies: ours.map(r => r.body ?? ""),
   }
 }
 

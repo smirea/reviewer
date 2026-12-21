@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
-import { discussion, payload, type Message, type Pull } from "./review"
+import { reviewers } from "../reviewers"
+import { discussion, inferPriorReviewers, payload, type Message, type Pull } from "./review"
 
 const pr: Pull = {
   node_id: "pr", number: 1, title: "", body: null, html_url: "https://github.com/me/app/pull/1",
@@ -97,4 +98,13 @@ test("Answers are published only when there is new discussion since the last rev
     answers: ["direct answer", "   "], findings: [],
   }, [], replied.hasNewDiscussion)
   expect(repliedPayload.body).toContain("direct answer")
+})
+
+test("Prior GitHub review headers recover the locked reviewer model without re-selecting", () => {
+  const candidates = Object.values(reviewers)
+  expect(inferPriorReviewers(["**No new findings** · claude-opus-5-5 · high\n\n<!-- reviewer:abc -->"], candidates))
+    .toEqual([reviewers.opus])
+  expect(inferPriorReviewers(["**1 finding** · gemini-4-neon · high\n\n<!-- reviewer:abc -->"], candidates))
+    .toEqual([reviewers.neon])
+  expect(inferPriorReviewers([], candidates)).toBeUndefined()
 })
