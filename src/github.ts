@@ -1,7 +1,17 @@
 import { createSign } from "node:crypto"
+import { readFile } from "node:fs/promises"
+import { basename, extname } from "node:path"
 import { discussion, type Commit, type Message, type Pull } from "./review"
 
 const api = "https://api.github.com/"
+const ASSET_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+}
+const MAX_ASSET_BYTES = 10 * 1024 * 1024
 
 export interface AppConfig {
   id: string
@@ -232,6 +242,52 @@ export async function login(account: string, appSlug?: string) {
   const token = (await Bun.$`gh auth token --hostname github.com --user ${account}`.text()).trim()
   if (!token) throw new Error(`No GitHub login for ${account}`)
   return makeClient(account, async () => token, appSlug)
+}
+
+// GitHub's user-attachments endpoint only accepts first-party OAuth tokens (like gh CLI's), not
+// third-party GitHub App installation tokens. Uploaded assets are scoped to repository_id so any
+// comment or bot review on that repo renders them inline.
+export async function uploadAsset(repo: string, repoId: number, filePath: string): Promise<string> {
+  const mime = ASSET_MIME[extname(filePath).toLowerCase()]
+  if (!mime) throw new Error(`Unsupported screenshot type: ${filePath}`)
+  const bytes = await readFile(filePath)
+  if (!bytes.length || bytes.length > MAX_ASSET_BYTES) {
+    throw new Error(`Screenshot ${filePath} has invalid size (${bytes.length} bytes)`)
+  }
+
+  const owner = repo.split("/")[0]?.toLowerCase()
+  const accounts = [...new Set([owner, "smirea", "smirea-ai"].filter((a): a is string => !!a))]
+  const url = new URL("https://uploads.github.com/user-attachments/assets")
+  url.searchParams.set("name", basename(filePath))
+  url.searchParams.set("content_type", mime)
+  url.searchParams.set("repository_id", String(repoId))
+
+  let lastError = "No gh account token could upload asset"
+  for (const account of accounts) {
+    const auth = await Bun.$`gh auth token --hostname github.com --user ${account}`.quiet().nothrow()
+    const token = auth.exitCode === 0 ? auth.text().trim() : ""
+    if (!token) continue
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + token,
+        Accept: "application/vnd.github+json",
+        "Content-Type": "application/octet-stream",
+        "User-Agent": "smirea-reviewer",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+      body: bytes,
+      signal: AbortSignal.timeout(30_000),
+    })
+    if (response.ok) {
+      const data = await response.json() as { url?: string }
+      if (data.url) return data.url
+      lastError = "Upload succeeded without returning an asset URL"
+      continue
+    }
+    lastError = `${account} upload ${response.status} ${(await response.text()).slice(0, 200)}`
+  }
+  throw new Error(`Failed to upload ${basename(filePath)} for ${repo}: ${lastError}`)
 }
 
 export type GitHubApp = ReturnType<typeof createApp>

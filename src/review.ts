@@ -25,6 +25,7 @@ export interface Pull {
   state: string
   draft: boolean
   head: { sha: string }
+  base?: { repo?: { id?: number } }
   changed_files: number
 }
 
@@ -43,6 +44,11 @@ export interface Commit {
   author?: { login?: string } | null
 }
 
+interface HighLevelFinding {
+  priority: "P0" | "P1" | "P2"
+  body: string
+}
+
 interface Finding {
   path: string
   line: number
@@ -51,9 +57,22 @@ interface Finding {
   body: string
 }
 
+export interface Screenshot {
+  path: string
+  caption: string
+}
+
+export interface UploadedScreenshot {
+  url: string
+  caption: string
+}
+
 export interface Review {
+  approve?: boolean
   answers: string[]
+  highLevelFindings?: HighLevelFinding[]
   findings: Finding[]
+  screenshots?: Screenshot[]
 }
 
 const trusted = (role: string) => ["OWNER", "MEMBER", "COLLABORATOR"].includes(role)
@@ -77,10 +96,10 @@ export function reviewerLabel(reviewer: Reviewer) {
 
 export function inferPriorReviewers(priorBodies: string[], candidates: Reviewer[]) {
   if (!priorBodies.length) return undefined
-  const headers = priorBodies.map(body => body.split("\n", 1)[0] ?? "")
+  const headers = priorBodies.map(body => (body.split("\n", 1)[0] ?? "").trim())
   const matched = candidates.filter(candidate => {
     const label = reviewerLabel(candidate)
-    return headers.some(header => header.includes(`· ${label}`))
+    return headers.some(header => header === label || header.includes(`· ${label}`))
   })
   return matched.length ? matched : undefined
 }
@@ -167,10 +186,18 @@ export function payload(
   review: Review,
   files: FilePatch[],
   allowAnswers = true,
+  screenshots: UploadedScreenshot[] = [],
 ) {
-  const count = review.findings.length
-  const verdict = count ? `${count} finding${count === 1 ? "" : "s"}` : "No new findings"
-  const summary = [`**${verdict}** · ${reviewerLabel(reviewer)}`]
+  const highLevel = review.highLevelFindings ?? []
+  const count = highLevel.length + review.findings.length
+  const event = count > 0 ? "REQUEST_CHANGES" : review.approve === false ? "COMMENT" : "APPROVE"
+  const label = reviewerLabel(reviewer)
+  const header = count ? `**${count} finding${count === 1 ? "" : "s"}** · ${label}` : label
+  const summary = [header]
+  for (const { priority, body } of highLevel) {
+    const text = body.trim()
+    if (text) summary.push(`**[${priority}]** ${text}`)
+  }
   if (allowAnswers) {
     for (const answer of review.answers) {
       const text = answer.trim()
@@ -188,6 +215,11 @@ export function payload(
       summary.push(`${path} (${side} ${line}) — ${text}`)
     }
   }
+  for (const { url, caption } of screenshots) {
+    const text = caption.trim()
+    const alt = text.replaceAll("]", "\\]")
+    summary.push(text ? `**${text}**\n![${alt}](${url})` : `![screenshot](${url})`)
+  }
   summary.push(`<!-- reviewer:${key} -->`)
-  return { event: "COMMENT", commit_id: head, body: summary.join("\n\n"), comments }
+  return { event, commit_id: head, body: summary.join("\n\n"), comments }
 }

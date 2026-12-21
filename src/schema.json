@@ -1,11 +1,24 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["answers", "findings"],
+  "required": ["approve", "answers", "highLevelFindings", "findings", "screenshots"],
   "properties": {
+    "approve": { "type": "boolean" },
     "answers": {
       "type": "array",
       "items": { "type": "string", "minLength": 1 }
+    },
+    "highLevelFindings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["priority", "body"],
+        "properties": {
+          "priority": { "type": "string", "enum": ["P0", "P1", "P2"] },
+          "body": { "type": "string", "minLength": 1 }
+        }
+      }
     },
     "findings": {
       "type": "array",
@@ -19,6 +32,18 @@
           "side": { "type": "string", "enum": ["LEFT", "RIGHT"] },
           "priority": { "type": "string", "enum": ["P0", "P1", "P2"] },
           "body": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "screenshots": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "caption"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "caption": { "type": "string", "minLength": 1 }
         }
       }
     }

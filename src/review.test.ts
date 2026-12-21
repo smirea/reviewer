@@ -102,9 +102,44 @@ test("Answers are published only when there is new discussion since the last rev
 
 test("Prior GitHub review headers recover the locked reviewer model without re-selecting", () => {
   const candidates = Object.values(reviewers)
+  expect(inferPriorReviewers(["claude-opus-5-5 · high\n\n<!-- reviewer:abc -->"], candidates))
+    .toEqual([reviewers.opus])
   expect(inferPriorReviewers(["**No new findings** · claude-opus-5-5 · high\n\n<!-- reviewer:abc -->"], candidates))
     .toEqual([reviewers.opus])
   expect(inferPriorReviewers(["**1 finding** · gemini-4-neon · high\n\n<!-- reviewer:abc -->"], candidates))
     .toEqual([reviewers.neon])
   expect(inferPriorReviewers([], candidates)).toBeUndefined()
+})
+
+test("Clean reviews approve, findings request changes, and non-approving answers comment", () => {
+  const approved = payload("abc", { provider: "test", model: "model" }, "key", {
+    approve: true, answers: [], highLevelFindings: [], findings: [],
+  }, [])
+  expect(approved.event).toBe("APPROVE")
+  expect(approved.body).toStartWith("model\n\n<!-- reviewer:key -->")
+
+  const comment = payload("abc", { provider: "test", model: "model" }, "key", {
+    approve: false, answers: ["Clarified."], highLevelFindings: [], findings: [],
+  }, [])
+  expect(comment.event).toBe("COMMENT")
+  expect(comment.body).toContain("Clarified.")
+
+  const review = payload(
+    "abc",
+    { provider: "test", model: "model" },
+    "key",
+    {
+      approve: true,
+      answers: [],
+      highLevelFindings: [{ priority: "P1", body: "Reuse existing sync client instead of adding a parallel one." }],
+      findings: [],
+    },
+    [],
+    true,
+    [{ url: "https://github.com/user-attachments/assets/123", caption: "Settings [mobile]" }],
+  )
+  expect(review.event).toBe("REQUEST_CHANGES")
+  expect(review.comments).toEqual([])
+  expect(review.body).toStartWith("**1 finding** · model\n\n**[P1]** Reuse existing sync client instead of adding a parallel one.")
+  expect(review.body).toContain("**Settings [mobile]**\n![Settings [mobile\\]](https://github.com/user-attachments/assets/123)")
 })

@@ -275,7 +275,7 @@ async function processPull(client: GitHub, repo: string, number: number) {
     else {
       log("Reviewing", pr.html_url, reviewer.model, pr.head.sha)
       const result = await examine(client, repo, context, reviewer, preview, ensureAcknowledged)
-      body = payload(pr.head.sha, reviewer, key, result.review, result.files, context.hasNewDiscussion)
+      body = payload(pr.head.sha, reviewer, key, result.review, result.files, context.hasNewDiscussion, result.screenshots)
       if (preview) {
         console.log(JSON.stringify(body, null, 2))
         continue
@@ -287,7 +287,7 @@ async function processPull(client: GitHub, repo: string, number: number) {
     if (current.eligible && current.event === event && !current.receipts.has(key)) {
       try {
         await client.request(context.path + "/reviews", body)
-        log("Reviewed", pr.html_url, app?.botLogin ?? client.account, reviewer.model, body.comments.length, "inline")
+        log("Reviewed", pr.html_url, app?.botLogin ?? client.account, reviewer.model, body.event, body.comments.length, "inline")
       } catch (error) {
         if (error instanceof HttpError && error.status >= 400 && error.status < 500 && error.status !== 429) {
           db.run("DELETE FROM drafts WHERE key=?", [key])
