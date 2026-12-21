@@ -1,7 +1,7 @@
 {
   // pulled from bun init
   "compilerOptions": {
-    "lib": ["ESNext", "DOM"],
+    "lib": ["ESNext"],
     "types": ["bun"],
     "target": "ESNext",
     "module": "Preserve",
