@@ -28,7 +28,6 @@ export interface Pull {
 
 export interface FilePatch {
   filename: string
-  previous_filename?: string
   patch?: string
   status: string
 }

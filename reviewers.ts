@@ -16,5 +16,5 @@ For each finding, explain the trigger, impact and a concrete fix. Anchor it to t
 relevant changed line. Use P0 for critical, P1 for high, P2 for medium. Omit low severity.
 Do not repeat findings already raised in the discussion. Address new contributor questions
 and explain whether the latest code fixes previously reported problems. Keep the summary
-short and specific. State any gaps in coverage. Never claim to have run tests.
+short and specific. State any gaps in coverage.
 `

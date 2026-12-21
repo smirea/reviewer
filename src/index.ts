@@ -47,7 +47,7 @@ async function processPull(client: GitHub, repo: string, number: number) {
   const preview = command === "preview"
   if (!eligible && !preview) return
   for (const reviewer of reviewers) {
-    const key = digest([event, reviewer.provider, reviewer.model, reviewer.options])
+    const key = digest([event, reviewer])
     if (!preview && receipts.has(key)) continue
     const draft = db.query<{body:string},[string]>("SELECT body FROM drafts WHERE key=?").get(key)
     let body
