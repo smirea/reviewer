@@ -1,28 +1,91 @@
-import { discussion, type Pull, type Message } from "./review"
+import { createSign } from "node:crypto"
+import { discussion, type Message, type Pull } from "./review"
 
 const api = "https://api.github.com/"
 
-export async function login(account: string) {
-  const token = (await Bun.$`gh auth token --hostname github.com --user ${account}`.text()).trim()
-  if (!token) throw new Error(`No GitHub login for ${account}`)
+export interface AppConfig {
+  id: string
+  slug: string
+  privateKey: string
+  webhookSecret: string
+}
 
+export interface RawAppEnv {
+  GITHUB_APP_ID?: string
+  GITHUB_APP_SLUG?: string
+  GITHUB_APP_PRIVATE_KEY_B64?: string
+  GITHUB_WEBHOOK_SECRET?: string
+}
+
+export function readAppConfig(values: RawAppEnv): AppConfig | undefined {
+  const entries = [
+    ["GITHUB_APP_ID", values.GITHUB_APP_ID],
+    ["GITHUB_APP_SLUG", values.GITHUB_APP_SLUG],
+    ["GITHUB_APP_PRIVATE_KEY_B64", values.GITHUB_APP_PRIVATE_KEY_B64],
+    ["GITHUB_WEBHOOK_SECRET", values.GITHUB_WEBHOOK_SECRET],
+  ] as const
+  const present = entries.filter(([, value]) => !!value?.trim())
+  if (present.length === 0) return undefined
+  if (present.length < entries.length) {
+    const missing = entries.filter(([, value]) => !value?.trim()).map(([key]) => key)
+    throw new Error(`Incomplete GitHub App configuration; missing: ${missing.join(", ")}`)
+  }
+  const privateKey = Buffer.from(values.GITHUB_APP_PRIVATE_KEY_B64!.trim(), "base64").toString("utf8")
+  if (!privateKey.includes("PRIVATE KEY")) {
+    throw new Error("GITHUB_APP_PRIVATE_KEY_B64 did not decode to a PEM private key")
+  }
+  return {
+    id: values.GITHUB_APP_ID!.trim(),
+    slug: values.GITHUB_APP_SLUG!.trim(),
+    privateKey,
+    webhookSecret: values.GITHUB_WEBHOOK_SECRET!.trim(),
+  }
+}
+
+export class HttpError extends Error {
+  status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+function base64url(input: string | Buffer) {
+  return Buffer.from(input).toString("base64url")
+}
+
+function createJwt(appId: string, privateKey: string) {
+  const now = Math.floor(Date.now() / 1000)
+  const header = base64url(JSON.stringify({ alg: "RS256", typ: "JWT" }))
+  const payload = base64url(JSON.stringify({ iat: now - 60, exp: now + 540, iss: appId }))
+  const signingInput = `${header}.${payload}`
+  const signature = createSign("RSA-SHA256").update(signingInput).sign(privateKey).toString("base64url")
+  return `${signingInput}.${signature}`
+}
+
+async function githubFetch(label: string, token: string, pathOrUrl: string, body?: unknown) {
+  const url = pathOrUrl.startsWith(api) ? pathOrUrl : api + pathOrUrl
+  const response = await fetch(url, {
+    method: body === undefined ? "GET" : "POST",
+    headers: {
+      Authorization: "Bearer " + token,
+      Accept: "application/vnd.github+json",
+      "Content-Type": "application/json",
+      "User-Agent": "smirea-reviewer",
+      "X-GitHub-Api-Version": "2022-11-28",
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000),
+  })
+  if (!response.ok) {
+    throw new HttpError(response.status, `${label} ${pathOrUrl} ${response.status} ${(await response.text()).slice(0, 500)}`)
+  }
+  return response
+}
+
+function makeClient(account: string, getToken: () => Promise<string>, appSlug?: string) {
   async function raw(pathOrUrl: string, body?: unknown) {
-    const url = pathOrUrl.startsWith(api) ? pathOrUrl : api + pathOrUrl
-    const response = await fetch(url, {
-      method: body === undefined ? "GET" : "POST",
-      headers: {
-        Authorization: "Bearer " + token,
-        Accept: "application/vnd.github+json",
-        "Content-Type": "application/json",
-        "User-Agent": "smirea-reviewer",
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(30_000),
-    })
-    if (!response.ok) {
-      throw new HttpError(response.status, `${account} ${pathOrUrl} ${response.status} ${(await response.text()).slice(0, 500)}`)
-    }
-    return response
+    return githubFetch(account, await getToken(), pathOrUrl, body)
   }
 
   async function request<T>(path: string, body?: unknown): Promise<T> {
@@ -74,7 +137,7 @@ export async function login(account: string) {
       pages<Message>(path + "/reviews"),
       pages<Message>(path + "/comments"),
     ])
-    return { path, pr, ...discussion(pr, comments, reviews.filter(r => r.submitted_at), inline) }
+    return { path, pr, ...discussion(pr, comments, reviews.filter(r => r.submitted_at), inline, appSlug) }
   }
 
   async function eyes(id: string) {
@@ -86,18 +149,89 @@ export async function login(account: string) {
     if (error) throw new HttpError(error.type === "NOT_FOUND" ? 404 : 400, error.message)
   }
 
-  return { request, pages, search, load, account, token, eyes }
+  return { request, pages, search, load, account, getToken, eyes }
 }
 
-export class HttpError extends Error {
-  status: number
-  constructor(status: number, message: string) {
-    super(message)
-    this.status = status
+export interface Installation {
+  id: number
+  account: { login: string, type: string }
+}
+
+export function createApp(config: AppConfig) {
+  const tokenCache = new Map<number, { token: string, expiresAt: number }>()
+  const pendingTokens = new Map<number, Promise<string>>()
+  const repoInstallations = new Map<string, Installation>()
+
+  async function appRaw(pathOrUrl: string, body?: unknown) {
+    return githubFetch(`app:${config.slug}`, createJwt(config.id, config.privateKey), pathOrUrl, body)
+  }
+
+  async function appRequest<T>(path: string, body?: unknown): Promise<T> {
+    return (await appRaw(path, body)).json() as Promise<T>
+  }
+
+  async function installations(): Promise<Installation[]> {
+    const rows: Installation[] = []
+    let next: string | undefined = "app/installations?per_page=100"
+    while (next) {
+      const response = await appRaw(next)
+      rows.push(...await response.json() as Installation[])
+      const link = response.headers.get("link") ?? ""
+      const match = /<([^>]+)>;\s*rel="next"/.exec(link)
+      next = match?.[1]?.startsWith(api) ? match[1] : undefined
+    }
+    return rows
+  }
+
+  async function installationToken(installationId: number) {
+    const cached = tokenCache.get(installationId)
+    if (cached && Date.now() < cached.expiresAt - 5 * 60_000) return cached.token
+    let pending = pendingTokens.get(installationId)
+    if (!pending) {
+      pending = (async () => {
+        const res = await appRequest<{ token: string, expires_at: string }>(
+          `app/installations/${installationId}/access_tokens`,
+          {},
+        )
+        tokenCache.set(installationId, { token: res.token, expiresAt: Date.parse(res.expires_at) })
+        return res.token
+      })().finally(() => { pendingTokens.delete(installationId) })
+      pendingTokens.set(installationId, pending)
+    }
+    return pending
+  }
+
+  function forInstallation(installationId: number, account: string) {
+    return makeClient(account, () => installationToken(installationId), config.slug)
+  }
+
+  async function forRepo(repo: string) {
+    let installation = repoInstallations.get(repo)
+    if (!installation) {
+      installation = await appRequest<Installation>(`repos/${repo}/installation`)
+      repoInstallations.set(repo, installation)
+    }
+    return forInstallation(installation.id, installation.account.login)
+  }
+
+  return {
+    config,
+    slug: config.slug,
+    botLogin: `${config.slug}[bot]`,
+    installations,
+    forInstallation,
+    forRepo,
   }
 }
 
-export type GitHub = Awaited<ReturnType<typeof login>>
+export async function login(account: string, appSlug?: string) {
+  const token = (await Bun.$`gh auth token --hostname github.com --user ${account}`.text()).trim()
+  if (!token) throw new Error(`No GitHub login for ${account}`)
+  return makeClient(account, async () => token, appSlug)
+}
+
+export type GitHubApp = ReturnType<typeof createApp>
+export type GitHub = ReturnType<typeof makeClient>
 export type Context = Awaited<ReturnType<GitHub["load"]>>
 interface Candidate {
   number: number

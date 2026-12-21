@@ -28,9 +28,16 @@ export async function checkout(repo: string, pr: Pull, token: string) {
   const local = await Bun.$`git -C ${cwd} cat-file -e ${refName + "^{commit}"}`.quiet().nothrow()
   if (local.exitCode !== 0) {
     const url = `https://github.com/${owner}/${name}.git`
-    // Fetch the PR head (including forks) without moving any local refs.
-    await Bun.$`git -C ${cwd} -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags --no-write-fetch-head ${url} ${"refs/pull/" + pr.number + "/head"}`
-      .env({ ...process.env, GH_TOKEN: token, GIT_TERMINAL_PROMPT: "0" }).quiet()
+    const basic = Buffer.from(`x-access-token:${token}`).toString("base64")
+    // Pass auth via GIT_CONFIG_* env vars so tokens stay out of process arguments and .git/config.
+    await Bun.$`git -C ${cwd} -c credential.helper= fetch --no-tags --no-write-fetch-head ${url} ${"refs/pull/" + pr.number + "/head"}`
+      .env({
+        ...process.env,
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "http.https://github.com/.extraHeader",
+        GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basic}`,
+      }).quiet()
   }
   const { worktree: { path } } = await rpc<{ worktree: { path: string } }>("vcs.createWorktree", {
     cwd, refName, path: null,

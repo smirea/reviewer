@@ -48,9 +48,14 @@ export interface Review {
 }
 
 const trusted = (role: string) => ["OWNER", "MEMBER", "COLLABORATOR"].includes(role)
-const mention = /(?<![\w@])@smirea(?:-ai)?(?![\w-])/i
 const receipt = /<!-- reviewer:([a-f0-9]{64}) -->/
 const effortKeys = new Set(["thought_level", "effort", "reasoningEffort", "reasoning_effort"])
+
+function mentionPattern(appSlug?: string) {
+  if (!appSlug) return /(?<![\w@])@smirea(?:-ai)?(?![\w-])/i
+  const escaped = appSlug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  return new RegExp(`(?<![\\w@])@(?:smirea(?:-ai)?|${escaped}(?:\\[bot\\])?)(?![\\w-])`, "i")
+}
 
 export function digest(value: unknown) {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex")
@@ -61,14 +66,18 @@ export function reviewerLabel(reviewer: Reviewer) {
   return [reviewer.name, reviewer.model, ...options].filter(Boolean).join(" · ")
 }
 
-export function discussion(pr: Pull, comments: Message[], reviews: Message[], inline: Message[]) {
-  const ours = reviews.filter(r => ["smirea", "smirea-ai"].includes(r.user?.login ?? "") && receipt.test(r.body ?? ""))
+export function discussion(pr: Pull, comments: Message[], reviews: Message[], inline: Message[], appSlug?: string) {
+  const ourLogins = new Set(["smirea", "smirea-ai"])
+  if (appSlug) ourLogins.add(`${appSlug.toLowerCase()}[bot]`)
+  const ours = reviews.filter(r => ourLogins.has((r.user?.login ?? "").toLowerCase()) && receipt.test(r.body ?? ""))
   const ids = new Set(ours.map(r => r.id))
+  const isOurs = (m: Message) => ours.includes(m) || ids.has(m.pull_request_review_id ?? -1)
   const timestamp = (m: Message) => m.updated_at ?? m.submitted_at ?? ""
   const messages = [...comments, ...reviews, ...inline]
-    .filter(m => m.body?.trim() && m.user && m.user.type !== "Bot")
+    .filter(m => m.body?.trim() && m.user && (isOurs(m) || m.user.type !== "Bot"))
     .sort((a, b) => timestamp(a).localeCompare(timestamp(b)))
-  const human = messages.filter(m => !ours.includes(m) && !ids.has(m.pull_request_review_id ?? -1))
+  const human = messages.filter(m => !isOurs(m))
+  const mention = mentionPattern(appSlug)
   const invited = (m: Message) => trusted(m.author_association) && mention.test(m.body!)
   const enrolled = trusted(pr.author_association) || ours.length > 0 || human.some(invited)
   const lastReview = ours.map(timestamp).sort().at(-1)

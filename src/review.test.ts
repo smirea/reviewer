@@ -10,33 +10,38 @@ const message: Message = {
   node_id: "mention", id: 1, user: { login: "me", type: "User" }, author_association: "COLLABORATOR", body: "@smirea-ai please review",
 }
 
-test("Only owners, members and collaborators can enroll a PR by opening it or mentioning either account", () => {
+test("Only owners, members and collaborators can enroll a PR by opening it or mentioning either account or the app", () => {
   for (const role of ["OWNER", "MEMBER", "COLLABORATOR"]) {
-    expect(discussion({ ...pr, author_association: role }, [], [], []).eligible).toBe(true)
-    for (const body of ["@smirea?", "Thanks @SMIREA-AI"]) {
-      expect(discussion(pr, [], [], [{ ...message, body, author_association: role }]).eligible).toBe(true)
+    expect(discussion({ ...pr, author_association: role }, [], [], [], "smirea-reviewer").eligible).toBe(true)
+    for (const body of ["@smirea?", "Thanks @SMIREA-AI", "@smirea-reviewer check this", "@smirea-reviewer[bot] pls"]) {
+      expect(discussion(pr, [], [], [{ ...message, body, author_association: role }], "smirea-reviewer").eligible).toBe(true)
     }
   }
   for (const role of ["CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "NONE"]) {
-    expect(discussion({ ...pr, author_association: role }, [{ ...message, author_association: role }], [], []).eligible).toBe(false)
+    expect(discussion({ ...pr, author_association: role }, [{ ...message, author_association: role }], [], [], "smirea-reviewer").eligible).toBe(false)
   }
-  for (const body of ["@smirea-other", "a@smirea.com", "@smirea-ai2"]) {
-    expect(discussion(pr, [{ ...message, body }], [], []).eligible).toBe(false)
+  for (const body of ["@smirea-other", "a@smirea.com", "@smirea-ai2", "@smirea-reviewer2"]) {
+    expect(discussion(pr, [{ ...message, body }], [], [], "smirea-reviewer").eligible).toBe(false)
   }
 })
 
-test("A push or human follow-up reopens review while our own summary, inline comments and bot replies cannot loop", () => {
-  const before = discussion(pr, [message], [], [])
-  const summary = { ...message, id: 2, user: { login: "smirea-ai", type: "User" }, body: `Summary\n<!-- reviewer:${"f".repeat(64)} -->` }
+test("A push or human follow-up reopens review while our own bot summary, inline comments and other bots cannot loop", () => {
+  const before = discussion(pr, [message], [], [], "smirea-reviewer")
+  const summary = {
+    ...message, id: 2, user: { login: "smirea-reviewer[bot]", type: "Bot" },
+    body: `Summary\n<!-- reviewer:${"f".repeat(64)} -->`,
+  }
   const inline = { ...summary, id: 3, pull_request_review_id: 2, body: "Finding" }
-  const bot = { ...message, id: 4, user: { type: "Bot", login: "bot" } }
-  const after = discussion(pr, [message, bot], [summary], [inline])
+  const otherBot = { ...message, id: 4, user: { type: "Bot", login: "dependabot[bot]" } }
+  const after = discussion(pr, [message, otherBot], [summary], [inline], "smirea-reviewer")
   expect(after.event).toBe(before.event)
   expect(after.receipts.has("f".repeat(64))).toBe(true)
-  expect(discussion({ ...pr, head: { sha: "def" } }, [message], [], []).event).not.toBe(before.event)
-  expect(discussion(pr, [message], [summary], [inline, { ...message, id: 5, body: "Fixed", in_reply_to_id: 3 }]).event).not.toBe(before.event)
-  expect(discussion({ ...pr, draft: true }, [message], [], []).eligible).toBe(false)
-  expect(discussion({ ...pr, state: "closed" }, [message], [], []).eligible).toBe(false)
+  // Our own bot summary and inline findings stay visible in messages for follow-up context, while other bots do not.
+  expect(after.messages.map(m => m.id)).toEqual([1, 2, 3])
+  expect(discussion({ ...pr, head: { sha: "def" } }, [message], [], [], "smirea-reviewer").event).not.toBe(before.event)
+  expect(discussion(pr, [message], [summary], [inline, { ...message, id: 5, body: "Fixed", in_reply_to_id: 3 }], "smirea-reviewer").event).not.toBe(before.event)
+  expect(discussion({ ...pr, draft: true }, [message], [], [], "smirea-reviewer").eligible).toBe(false)
+  expect(discussion({ ...pr, state: "closed" }, [message], [], [], "smirea-reviewer").eligible).toBe(false)
 })
 
 test("GitHub receives inline comments for changed and context lines on the valid side while misplaced findings stay in the summary", () => {
@@ -63,30 +68,30 @@ test("Eyes acknowledge every new human comment and the invitation without reacti
   const reply = { ...old, node_id: "reply", id: 3, updated_at: "2026-02-03" }
   const inline = { ...reply, node_id: "inline", id: 4, pull_request_review_id: 10 }
   const start = "2026-02-02"
-  expect(discussion(pr, [message, old, reply], [], [inline]).acknowledgements(start)).toEqual(["mention", "reply", "inline"])
+  expect(discussion(pr, [message, old, reply], [], [inline], "smirea-reviewer").acknowledgements(start)).toEqual(["mention", "reply", "inline"])
   const receipt = {
-    ...message, id: 10, user: { login: "smirea-ai", type: "User" }, submitted_at: start,
+    ...message, id: 10, user: { login: "smirea-reviewer[bot]", type: "Bot" }, submitted_at: start,
     body: "<!-- reviewer:" + "a".repeat(64) + " -->",
   }
-  expect(discussion(pr, [message, old, reply], [receipt], [inline]).acknowledgements(start)).toEqual(["reply"])
+  expect(discussion(pr, [message, old, reply], [receipt], [inline], "smirea-reviewer").acknowledgements(start)).toEqual(["reply"])
 })
 
 test("Answers are published only when there is new discussion since the last review", () => {
   const receipt = {
-    ...message, id: 10, user: { login: "smirea-ai", type: "User" }, submitted_at: "2026-02-02",
+    ...message, id: 10, user: { login: "smirea-reviewer[bot]", type: "Bot" }, submitted_at: "2026-02-02",
     body: "<!-- reviewer:" + "a".repeat(64) + " -->",
   }
   const old = { ...message, id: 2, updated_at: "2026-02-01", body: "Old question?" }
   const fresh = { ...message, id: 3, updated_at: "2026-02-03", body: "New question?" }
 
-  const quiet = discussion(pr, [old], [receipt], [])
+  const quiet = discussion(pr, [old], [receipt], [], "smirea-reviewer")
   expect(quiet.hasNewDiscussion).toBe(false)
   const quietPayload = payload("abc", { provider: "test", model: "model" }, "key", {
     answers: ["stale answer"], findings: [],
   }, [], quiet.hasNewDiscussion)
   expect(quietPayload.body).not.toContain("stale answer")
 
-  const replied = discussion(pr, [old, fresh], [receipt], [])
+  const replied = discussion(pr, [old, fresh], [receipt], [], "smirea-reviewer")
   expect(replied.hasNewDiscussion).toBe(true)
   const repliedPayload = payload("abc", { provider: "test", model: "model" }, "key", {
     answers: ["direct answer", "   "], findings: [],

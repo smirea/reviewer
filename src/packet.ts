@@ -48,7 +48,7 @@ export async function examine(
   const title = `${repo} #${pr.number} · ${reviewerLabel(reviewer)} · ${pr.head.sha.slice(0, 7)}${preview ? " · preview" : ""}`
   try {
     await writeFile(input, sections.join("\n\n"))
-    const tree = await checkout(repo, pr, client.token)
+    const tree = await checkout(repo, pr, await client.getToken())
     try {
       const review = await runReview(reviewer, title, input, tree.path)
       return { files, review }

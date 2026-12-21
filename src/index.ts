@@ -1,26 +1,34 @@
 import { Database } from "bun:sqlite"
+import { timingSafeEqual } from "node:crypto"
 import { existsSync, mkdirSync, statSync } from "node:fs"
+import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import { reviewers, prompt } from "../reviewers"
-import { HttpError, login, type Context, type GitHub } from "./github"
+import { prompt, reviewers } from "../reviewers"
+import env from "./env"
+import { createApp, HttpError, login, readAppConfig, type AppConfig, type Context, type GitHub, type GitHubApp } from "./github"
 import { examine } from "./packet"
 import { digest, payload } from "./review"
+import { appManifest, exchangeManifestCode, isAllowedAccount, parseWebhook, setupPageHtml, verifySignature } from "./webhook"
 
 const MAX_CONCURRENT = 4
+const SYNC_INTERVAL_MS = 15 * 60_000
 const [command, url] = Bun.argv.slice(2)
-if (!["scan", "preview", "run"].includes(command) || (command === "preview") !== !!url) {
-  throw new Error("Usage: bun src/index.ts scan | preview <PR URL> | run")
+if (!["scan", "preview", "serve", "setup"].includes(command) || (command === "preview") !== !!url) {
+  throw new Error("Usage: bun src/index.ts serve | scan | preview <PR URL> | setup")
 }
 if (!prompt.trim() || !reviewers.length || reviewers.some(r => !r.provider.trim() || !r.model.trim())) {
   throw new Error("Set a prompt and at least one provider and model in reviewers.ts")
 }
-for (const tool of ["t3", "gh"]) if (!Bun.which(tool)) throw new Error(`Missing ${tool} on PATH`)
+if ((command === "serve" || command === "preview") && !Bun.which("t3")) {
+  throw new Error("Missing t3 on PATH")
+}
 
-const cache = join(import.meta.dir, "../.cache")
+const root = join(import.meta.dir, "..")
+const cache = join(root, ".cache")
 mkdirSync(cache, { recursive: true, mode: 0o700 })
 const storage = join(cache, "state.sqlite")
 const existed = existsSync(storage)
-const db = new Database(command === "run" ? storage : ":memory:")
+const db = new Database(command === "serve" || command === "setup" ? storage : ":memory:")
 db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
 db.run("CREATE TABLE IF NOT EXISTS scans (pr TEXT PRIMARY KEY, stamp TEXT, until_ms INTEGER)")
 db.run("CREATE TABLE IF NOT EXISTS drafts (key TEXT PRIMARY KEY, body TEXT)")
@@ -29,7 +37,7 @@ const remember = db.query("INSERT OR REPLACE INTO scans VALUES (?, ?, ?)")
 const log = (...values: unknown[]) => console.log(new Date().toISOString(), ...values)
 
 let started = ""
-if (command === "run") {
+if (command === "serve") {
   const row = db.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key=?").get("started_at")
   if (row) started = row.value
   else {
@@ -38,98 +46,155 @@ if (command === "run") {
   }
 }
 
-if (command === "preview") {
-  const match = /^https:\/\/github\.com\/([\w-]+)\/([\w.-]+)\/pull\/(\d+)\/?$/i.exec(url)
-  if (!match) throw new Error("Expected a GitHub PR URL (https://github.com/owner/repo/pull/123)")
-  const repo = `${match[1]}/${match[2]}`
-  const client = await login(match[1].toLowerCase() === "smirea-ai" ? "smirea-ai" : "smirea")
-  await processPull(client, client, repo, Number(match[3]))
-} else {
-  const [owner, ai] = await Promise.all([login("smirea"), login("smirea-ai")])
-  const accounts = [owner, ai]
+let app: GitHubApp | undefined = (() => {
+  const config = readAppConfig(env)
+  return config ? createApp(config) : undefined
+})()
 
-  if (command === "scan") {
-    await Promise.all(accounts.map(async client => {
-      const candidates = await client.search()
-      await Promise.all(candidates.map(c => processPull(client, ai, c.repository.nameWithOwner, c.number)))
-    }))
-  } else {
-    const active = new Map<string, { stamp: string, promise: Promise<void> }>()
-    const poll = async () => {
-      const results = await Promise.allSettled(accounts.map(async client => {
-        for (const candidate of await client.search()) {
-          const repo = candidate.repository.nameWithOwner
-          const pr = `${repo}#${candidate.number}`
-          const stamp = digest([candidate, reviewers])
-          const running = active.get(pr)
-          if (running) {
-            if (running.stamp !== stamp) {
-              running.stamp = stamp
-              await client.load(repo, candidate.number)
-                .then(context => acknowledge(client, ai, context))
-                .catch(error => console.error(new Date().toISOString(), pr, error))
-            }
-            continue
-          }
-          if (recent.get(pr, stamp, Date.now())) continue
-          if (active.size >= MAX_CONCURRENT) break
-          const promise = processPull(client, ai, repo, candidate.number)
-            .then(() => { remember.run(pr, stamp, Date.now() + 30 * 60_000) })
-            .catch(error => {
-              console.error(new Date().toISOString(), pr, error)
-              remember.run(pr, stamp, Date.now() + 5 * 60_000)
-              process.exitCode = 1
-            })
-            .finally(() => { active.delete(pr) })
-          active.set(pr, { stamp, promise })
-        }
-      }))
-      for (const r of results) {
-        if (r.status === "rejected") {
-          console.error(r.reason)
-          process.exitCode = 1
-        }
-      }
-    }
+function getOrCreateSetupToken() {
+  const row = db.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key=?").get("setup_token")
+  if (row?.value) return row.value
+  const token = Buffer.from(crypto.getRandomValues(new Uint8Array(24))).toString("hex")
+  db.run("INSERT OR REPLACE INTO meta VALUES ('setup_token', ?)", [token])
+  return token
+}
 
-    // launchd skips ticks during a long review. Keep polling every minute until active jobs finish.
-    await poll()
-    while (active.size > 0) {
-      let timer: ReturnType<typeof setTimeout>
-      await Promise.race([
-        ...Array.from(active.values(), a => a.promise),
-        new Promise<void>(resolve => { timer = setTimeout(resolve, 60_000) }),
-      ])
-      clearTimeout(timer!)
-      await poll()
+function secureEqual(a: string, b: string) {
+  const left = Buffer.from(a, "utf8")
+  const right = Buffer.from(b, "utf8")
+  return left.length === right.length && timingSafeEqual(left, right)
+}
+
+async function persistAppConfig(config: AppConfig) {
+  const localEnvPath = join(root, ".env.local")
+  const b64 = Buffer.from(config.privateKey, "utf8").toString("base64")
+  const updates: Record<string, string> = {
+    GITHUB_APP_ID: config.id,
+    GITHUB_APP_SLUG: config.slug,
+    GITHUB_APP_PRIVATE_KEY_B64: b64,
+    GITHUB_WEBHOOK_SECRET: config.webhookSecret,
+  }
+  const existing = existsSync(localEnvPath) ? await readFile(localEnvPath, "utf8") : ""
+  const lines = existing ? existing.split("\n") : []
+  const seen = new Set<string>()
+  const next = lines.map(line => {
+    const match = /^([A-Z0-9_]+)=/.exec(line)
+    if (!match || !Object.hasOwn(updates, match[1])) return line
+    const key = match[1]
+    seen.add(key)
+    const comment = line.match(/\s+#.*$/)?.[0] ?? ""
+    return `${key}='${updates[key]}'${comment}`
+  })
+  for (const [key, value] of Object.entries(updates)) {
+    if (!seen.has(key)) next.push(`${key}='${value}'`)
+  }
+  await writeFile(localEnvPath, next.join("\n").replace(/\n*$/, "\n"), { mode: 0o600 })
+
+  const envManager = Bun.which("env-manager")
+  if (envManager) {
+    const upload = await Bun.$`${envManager} up`.cwd(root).quiet().nothrow()
+    if (upload.exitCode !== 0) {
+      console.error("env-manager up failed:", upload.stderr.toString().trim() || upload.stdout.toString().trim())
     }
   }
 }
 
-async function asReviewer(client: GitHub, ai: GitHub, send: (account: GitHub) => Promise<unknown>) {
+interface ReviewJob {
+  installationId: number
+  account: string
+  repo: string
+  number: number
+  stamp?: string
+}
+
+const active = new Set<string>()
+const queued = new Map<string, ReviewJob>()
+const dirty = new Map<string, ReviewJob>()
+
+function enqueueReview(job: ReviewJob) {
+  const prKey = `${job.repo}#${job.number}`
+  if (active.has(prKey)) {
+    dirty.set(prKey, job)
+    if (app) {
+      const client = app.forInstallation(job.installationId, job.account)
+      void client.load(job.repo, job.number)
+        .then(context => acknowledge(client, context))
+        .catch(error => console.error(new Date().toISOString(), prKey, error))
+    }
+    return
+  }
+  queued.set(prKey, job)
+  drain()
+}
+
+function drain() {
+  if (!app) return
+  while (active.size < MAX_CONCURRENT && queued.size > 0) {
+    const first = queued.entries().next().value
+    if (!first) break
+    const [prKey, job] = first
+    queued.delete(prKey)
+    active.add(prKey)
+    const client = app.forInstallation(job.installationId, job.account)
+    void processPull(client, job.repo, job.number)
+      .then(() => {
+        if (job.stamp) remember.run(prKey, job.stamp, Date.now() + 30 * 60_000)
+      })
+      .catch(error => {
+        console.error(new Date().toISOString(), prKey, error)
+        if (job.stamp) remember.run(prKey, job.stamp, Date.now() + 5 * 60_000)
+      })
+      .finally(() => {
+        active.delete(prKey)
+        const followUp = dirty.get(prKey)
+        if (followUp) {
+          dirty.delete(prKey)
+          queued.set(prKey, followUp)
+        }
+        drain()
+      })
+  }
+}
+
+async function syncInstallation(installationId: number, account: string) {
+  if (!app || !isAllowedAccount(account)) return
+  const client = app.forInstallation(installationId, account)
+  const candidates = await client.search()
+  for (const candidate of candidates) {
+    const repo = candidate.repository.nameWithOwner
+    const prKey = `${repo}#${candidate.number}`
+    const stamp = digest([candidate, reviewers])
+    if (recent.get(prKey, stamp, Date.now())) continue
+    enqueueReview({ installationId, account, repo, number: candidate.number, stamp })
+  }
+}
+
+async function syncAll() {
+  if (!app) return
   try {
-    await send(ai)
-    return ai.account
+    const list = (await app.installations()).filter(i => isAllowedAccount(i.account.login))
+    const results = await Promise.allSettled(list.map(i => syncInstallation(i.id, i.account.login)))
+    for (const r of results) {
+      if (r.status === "rejected") console.error(new Date().toISOString(), "sync failed", r.reason)
+    }
   } catch (error) {
-    if (!(error instanceof HttpError && error.status === 404 && client !== ai)) throw error
-    await send(client)
-    return client.account
+    console.error(new Date().toISOString(), "syncAll failed", error)
   }
 }
 
-async function acknowledge(client: GitHub, ai: GitHub, context: Context) {
-  if (command !== "run" || !context.eligible) return
+async function acknowledge(client: GitHub, context: Context) {
+  if (command !== "serve" || !context.eligible) return
   // GitHub stores one reaction per account, subject and emoji, including across retries.
   for (const id of [context.pr.node_id, ...context.acknowledgements(started)]) {
     try {
-      await asReviewer(client, ai, sender => sender.eyes(id))
+      await client.eyes(id)
     } catch (error) {
       console.error("Unable to react", context.pr.html_url, error)
     }
   }
 }
 
-async function processPull(client: GitHub, ai: GitHub, repo: string, number: number) {
+async function processPull(client: GitHub, repo: string, number: number) {
   const context = await client.load(repo, number)
   const { pr, eligible, event, receipts } = context
   if (command === "scan") {
@@ -148,7 +213,7 @@ async function processPull(client: GitHub, ai: GitHub, repo: string, number: num
     else {
       log("Reviewing", pr.html_url, reviewer.model, pr.head.sha)
       const result = await examine(client, repo, context, reviewer, preview, async () => {
-        if (!acknowledged) await acknowledge(client, ai, context)
+        if (!acknowledged) await acknowledge(client, context)
         acknowledged = true
       })
       body = payload(pr.head.sha, reviewer, key, result.review, result.files, context.hasNewDiscussion)
@@ -162,8 +227,8 @@ async function processPull(client: GitHub, ai: GitHub, repo: string, number: num
     const current = await client.load(repo, number)
     if (current.eligible && current.event === event && !current.receipts.has(key)) {
       try {
-        const account = await asReviewer(client, ai, sender => sender.request(context.path + "/reviews", body))
-        log("Reviewed", pr.html_url, account, reviewer.model, body.comments.length, "inline")
+        await client.request(context.path + "/reviews", body)
+        log("Reviewed", pr.html_url, app?.botLogin ?? client.account, reviewer.model, body.comments.length, "inline")
       } catch (error) {
         if (error instanceof HttpError && error.status >= 400 && error.status < 500 && error.status !== 429) {
           db.run("DELETE FROM drafts WHERE key=?", [key])
@@ -173,4 +238,145 @@ async function processPull(client: GitHub, ai: GitHub, repo: string, number: num
     } else log("Skipping stale or delivered review", pr.html_url)
     db.run("DELETE FROM drafts WHERE key=?", [key])
   }
+}
+
+if (command === "setup") {
+  if (app) {
+    console.log(`GitHub App already configured: ${app.slug} (id ${app.config.id})`)
+    console.log(`Install URL: https://github.com/apps/${app.slug}/installations/new`)
+  } else {
+    const token = getOrCreateSetupToken()
+    console.log(`Open this URL to create and connect the GitHub App:\n${env.PUBLIC_URL.replace(/\/+$/, "")}/setup?token=${token}`)
+  }
+} else if (command === "preview") {
+  const match = /^https:\/\/github\.com\/([\w-]+)\/([\w.-]+)\/pull\/(\d+)\/?$/i.exec(url)
+  if (!match) throw new Error("Expected a GitHub PR URL (https://github.com/owner/repo/pull/123)")
+  const repo = `${match[1]}/${match[2]}`
+  let client: GitHub | undefined
+  if (app) {
+    try {
+      client = await app.forRepo(repo)
+    } catch (error) {
+      if (!(error instanceof HttpError && error.status === 404)) throw error
+    }
+  }
+  if (!client) {
+    if (!Bun.which("gh")) throw new Error("Missing gh on PATH for preview fallback")
+    client = await login(match[1].toLowerCase() === "smirea-ai" ? "smirea-ai" : "smirea", app?.slug)
+  }
+  await processPull(client, repo, Number(match[3]))
+} else if (command === "scan") {
+  if (!app) throw new Error("GitHub App not configured yet. Start the service and run `bun run setup`.")
+  const list = (await app.installations()).filter(i => isAllowedAccount(i.account.login))
+  if (!list.length) console.log(`No allowed installations yet. Install at https://github.com/apps/${app.slug}/installations/new`)
+  await Promise.all(list.map(async inst => {
+    const client = app!.forInstallation(inst.id, inst.account.login)
+    const candidates = await client.search()
+    await Promise.all(candidates.map(c => processPull(client, c.repository.nameWithOwner, c.number)))
+  }))
+} else {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: env.PORT,
+    async fetch(req) {
+      const reqUrl = new URL(req.url)
+
+      if (req.method === "GET" && reqUrl.pathname === "/health") {
+        return Response.json({
+          ok: true,
+          configured: !!app,
+          app: app?.slug ?? null,
+          active: active.size,
+          queued: queued.size,
+        })
+      }
+
+      if (req.method === "GET" && reqUrl.pathname === "/setup") {
+        if (app) return new Response("Already configured", { status: 404 })
+        const expected = getOrCreateSetupToken()
+        const provided = reqUrl.searchParams.get("token") ?? ""
+        if (!secureEqual(provided, expected)) return new Response("Invalid setup token", { status: 403 })
+        return new Response(setupPageHtml(appManifest(env.PUBLIC_URL, expected)), {
+          headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+        })
+      }
+
+      if (req.method === "GET" && reqUrl.pathname === "/setup/callback") {
+        if (app) return new Response("Already configured", { status: 404 })
+        const expected = getOrCreateSetupToken()
+        const provided = reqUrl.searchParams.get("token") ?? ""
+        const code = reqUrl.searchParams.get("code") ?? ""
+        if (!secureEqual(provided, expected)) return new Response("Invalid setup token", { status: 403 })
+        if (!code) return new Response("Missing code", { status: 400 })
+        try {
+          const creds = await exchangeManifestCode(code)
+          await persistAppConfig(creds)
+          db.run("DELETE FROM meta WHERE key='setup_token'")
+          app = createApp(creds)
+          log("Configured GitHub App", creds.slug, "id", creds.id)
+          return Response.redirect(`https://github.com/apps/${creds.slug}/installations/new`, 302)
+        } catch (error) {
+          console.error(new Date().toISOString(), "setup callback failed", error)
+          return new Response(`Setup failed: ${error instanceof Error ? error.message : String(error)}`, { status: 500 })
+        }
+      }
+
+      if (req.method === "POST" && reqUrl.pathname === "/webhook") {
+        if (!app) return Response.json({ error: "GitHub App not configured" }, { status: 503 })
+        const raw = new Uint8Array(await req.arrayBuffer())
+        const sig = req.headers.get("x-hub-signature-256")
+        if (!verifySignature(raw, sig, app.config.webhookSecret)) {
+          return Response.json({ error: "Invalid signature" }, { status: 401 })
+        }
+        let body: unknown
+        try {
+          body = JSON.parse(new TextDecoder().decode(raw))
+        } catch {
+          return Response.json({ error: "Invalid JSON" }, { status: 400 })
+        }
+        const event = req.headers.get("x-github-event")
+        const action = parseWebhook(event, body)
+        if (action.kind === "ping") {
+          log("Webhook ping received")
+          return Response.json({ ok: true })
+        }
+        if (action.kind === "ignore") {
+          return Response.json({ ok: true, ignored: action.reason })
+        }
+        if (action.kind === "sync") {
+          log("Webhook sync", action.account, "installation", action.installationId)
+          void syncInstallation(action.installationId, action.account)
+          return Response.json({ ok: true, syncing: action.account }, { status: 202 })
+        }
+        log("Webhook", event, `${action.repo}#${action.number}`)
+        enqueueReview({
+          installationId: action.installationId,
+          account: action.account,
+          repo: action.repo,
+          number: action.number,
+        })
+        return Response.json({ ok: true, queued: `${action.repo}#${action.number}` }, { status: 202 })
+      }
+
+      return Response.json({ error: "Not found" }, { status: 404 })
+    },
+  })
+
+  log(`Reviewer listening on http://${server.hostname}:${server.port} (${env.PUBLIC_URL})`)
+  if (app) {
+    log("GitHub App active:", app.slug)
+    void syncAll()
+  } else {
+    const token = getOrCreateSetupToken()
+    log(`GitHub App not configured yet. Open: ${env.PUBLIC_URL.replace(/\/+$/, "")}/setup?token=${token}`)
+  }
+
+  const syncTimer = setInterval(() => void syncAll(), SYNC_INTERVAL_MS)
+  const shutdown = () => {
+    clearInterval(syncTimer)
+    server.stop()
+    process.exit(0)
+  }
+  process.on("SIGINT", shutdown)
+  process.on("SIGTERM", shutdown)
 }

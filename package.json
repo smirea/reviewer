@@ -9,10 +9,14 @@
     "typecheck": "bun check",
     "test": "bun test --pass-with-no-tests",
     "build": "bun build src/index.ts --target bun --outdir dist",
-    "scan": "bun src/index.ts scan",
-    "preview": "bun src/index.ts preview",
-    "start": "bun src/index.ts run",
+    "scan": "env-manager run -- bun --no-env-file src/index.ts scan",
+    "preview": "env-manager run -- bun --no-env-file src/index.ts preview",
+    "setup": "env-manager run -- bun --no-env-file src/index.ts setup",
+    "start": "env-manager run -- bun --no-env-file src/index.ts serve",
     "service": "bun scripts/service.ts"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/bun": "^1.5.0",
