@@ -191,7 +191,8 @@ export function payload(
 ) {
   const highLevel = review.highLevelFindings ?? []
   const count = highLevel.length + review.findings.length
-  const event = count > 0 ? "REQUEST_CHANGES" : review.approve === false ? "COMMENT" : "APPROVE"
+  const event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT" =
+    count > 0 ? "REQUEST_CHANGES" : review.approve === false ? "COMMENT" : "APPROVE"
   const label = reviewerLabel(reviewer)
   const header = count ? `**${count} finding${count === 1 ? "" : "s"}** · ${label}` : label
   const summary = [header]
@@ -223,6 +224,34 @@ export function payload(
   }
   summary.push(`<!-- reviewer:${key} -->`)
   return { event, commit_id: head, body: summary.join("\n\n"), comments }
+}
+
+export function checkOutcome(
+  event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT",
+  findingCount: number,
+  reviewer: Reviewer,
+) {
+  const label = reviewerLabel(reviewer)
+  if (event === "APPROVE") {
+    return {
+      conclusion: "success" as const,
+      title: `Approved · ${label}`,
+      summary: "No actionable findings.",
+    }
+  }
+  if (event === "REQUEST_CHANGES") {
+    const countText = `${findingCount} finding${findingCount === 1 ? "" : "s"}`
+    return {
+      conclusion: "action_required" as const,
+      title: `${countText} · ${label}`,
+      summary: `Reviewer requested changes (${countText}). See the PR review for details.`,
+    }
+  }
+  return {
+    conclusion: "action_required" as const,
+    title: `Answered (earlier findings open) · ${label}`,
+    summary: "Reviewer replied to follow-up discussion while earlier findings remain unresolved.",
+  }
 }
 
 export function steerMessage(

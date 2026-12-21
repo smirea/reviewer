@@ -73,10 +73,10 @@ function createJwt(appId: string, privateKey: string) {
   return `${signingInput}.${signature}`
 }
 
-async function githubFetch(label: string, token: string, pathOrUrl: string, body?: unknown) {
+async function githubFetch(label: string, token: string, pathOrUrl: string, body?: unknown, method?: string) {
   const url = pathOrUrl.startsWith(api) ? pathOrUrl : api + pathOrUrl
   const response = await fetch(url, {
-    method: body === undefined ? "GET" : "POST",
+    method: method ?? (body === undefined ? "GET" : "POST"),
     headers: {
       Authorization: "Bearer " + token,
       Accept: "application/vnd.github+json",
@@ -94,12 +94,12 @@ async function githubFetch(label: string, token: string, pathOrUrl: string, body
 }
 
 function makeClient(account: string, getToken: () => Promise<string>, appSlug?: string) {
-  async function raw(pathOrUrl: string, body?: unknown) {
-    return githubFetch(account, await getToken(), pathOrUrl, body)
+  async function raw(pathOrUrl: string, body?: unknown, method?: string) {
+    return githubFetch(account, await getToken(), pathOrUrl, body, method)
   }
 
-  async function request<T>(path: string, body?: unknown): Promise<T> {
-    return (await raw(path, body)).json() as Promise<T>
+  async function request<T>(path: string, body?: unknown, method?: string): Promise<T> {
+    return (await raw(path, body, method)).json() as Promise<T>
   }
 
   async function pages<T>(path: string) {
@@ -163,7 +163,50 @@ function makeClient(account: string, getToken: () => Promise<string>, appSlug?: 
     if (error) throw new HttpError(error.type === "NOT_FOUND" ? 404 : 400, error.message)
   }
 
-  return { request, pages, search, load, commits, account, getToken, eyes }
+  async function startCheck(repo: string, sha: string, title: string, summary: string): Promise<number | undefined> {
+    try {
+      const created = await request<{ id: number }>(`repos/${repo}/check-runs`, {
+        name: "Reviewer",
+        head_sha: sha,
+        status: "in_progress",
+        started_at: new Date().toISOString(),
+        output: { title, summary },
+      })
+      return created.id
+    } catch (error) {
+      // Allow reviews to proceed if the installation hasn't granted checks: write yet.
+      if (error instanceof HttpError && error.status === 403) {
+        console.error("Skipping check run (grant checks: write on the GitHub App):", repo)
+        return undefined
+      }
+      console.error("Unable to create check run", repo, sha, error)
+      return undefined
+    }
+  }
+
+  async function finishCheck(
+    repo: string,
+    checkId: number | undefined,
+    conclusion: "success" | "action_required" | "failure" | "neutral",
+    title: string,
+    summary: string,
+    detailsUrl?: string,
+  ) {
+    if (!checkId) return
+    try {
+      await request(`repos/${repo}/check-runs/${checkId}`, {
+        status: "completed",
+        completed_at: new Date().toISOString(),
+        conclusion,
+        ...(detailsUrl ? { details_url: detailsUrl } : {}),
+        output: { title, summary },
+      }, "PATCH")
+    } catch (error) {
+      console.error("Unable to update check run", repo, checkId, error)
+    }
+  }
+
+  return { request, pages, search, load, commits, account, getToken, eyes, startCheck, finishCheck }
 }
 
 export interface Installation {

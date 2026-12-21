@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { reviewers } from "../reviewers"
-import { discussion, inferPriorReviewers, payload, steerMessage, type Message, type Pull } from "./review"
+import { checkOutcome, discussion, inferPriorReviewers, payload, steerMessage, type Message, type Pull } from "./review"
 
 const pr: Pull = {
   node_id: "pr", number: 1, title: "", body: null, html_url: "https://github.com/me/app/pull/1",
@@ -164,4 +164,14 @@ test("Mid-review steer messages carry only changed commits and new or edited hum
   expect(both).toContain("src/app.ts:12")
   expect(both).toContain("Fixed in latest push")
   expect(both).not.toContain("Initial note")
+})
+
+test("Reviewer check run conclusions map approve to success and findings or open comments to action_required", () => {
+  const reviewer = { provider: "claudeAgent", model: "claude-opus-5-5", options: { effort: "high" } }
+  expect(checkOutcome("APPROVE", 0, reviewer).conclusion).toBe("success")
+  expect(checkOutcome("REQUEST_CHANGES", 2, reviewer)).toMatchObject({
+    conclusion: "action_required",
+    title: "2 findings · claude-opus-5-5 · high",
+  })
+  expect(checkOutcome("COMMENT", 0, reviewer).conclusion).toBe("action_required")
 })

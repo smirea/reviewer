@@ -7,7 +7,7 @@ import { defaultReviewer, prompt, reviewers, selector, selectorPrompt, type Revi
 import env from "./env"
 import { createApp, HttpError, login, readAppConfig, type AppConfig, type Context, type GitHub, type GitHubApp } from "./github"
 import { examine } from "./packet"
-import { classificationInput, digest, inferPriorReviewers, payload, reviewerLabel } from "./review"
+import { classificationInput, checkOutcome, digest, inferPriorReviewers, payload, reviewerLabel } from "./review"
 import { selectReviewer } from "./t3"
 import { appManifest, exchangeManifestCode, isAllowedAccount, parseWebhook, setupPageHtml, verifySignature } from "./webhook"
 
@@ -285,29 +285,87 @@ async function processPull(client: GitHub, repo: string, number: number, job?: R
     let targetContext = context
     let key = digest([event, reviewer])
     if (!preview && receipts.has(key)) continue
+    const label = reviewerLabel(reviewer)
     const draft = db.query<{ body: string }, [string]>("SELECT body FROM drafts WHERE key=?").get(key)
-    let body
-    if (draft) body = JSON.parse(draft.body)
-    else {
+    let body: ReturnType<typeof payload>
+    let findingCount = 0
+    let checkId: number | undefined
+    let checkSha = pr.head.sha
+    let pendingCheck: Promise<unknown> = Promise.resolve()
+    if (draft) {
+      body = JSON.parse(draft.body)
+      findingCount = body.comments.length
+    } else {
       log("Reviewing", pr.html_url, reviewer.model, pr.head.sha)
+      if (!preview) {
+        checkId = await client.startCheck(
+          repo,
+          checkSha,
+          `Reviewing · ${label}`,
+          `Reviewing commit \`${checkSha.slice(0, 7)}\` with ${label}.`,
+        )
+      }
       let result
       try {
         result = await examine(client, repo, context, reviewer, preview, {
           onStart: ensureAcknowledged,
           onAcknowledge: nextContext => acknowledge(client, nextContext),
           onRegisterSteer: preview ? undefined : notify => activeSteers.set(prKey, notify),
-          onSteered: (nextContext, kind) => log("Steered", nextContext.pr.html_url, reviewer.model, kind),
+          onSteered: (nextContext, kind) => {
+            log("Steered", nextContext.pr.html_url, reviewer.model, kind)
+            if (!preview && nextContext.pr.head.sha !== checkSha) {
+              const targetSha = nextContext.pr.head.sha
+              checkSha = targetSha
+              pendingCheck = pendingCheck.then(async () => {
+                const prevId = checkId
+                checkId = undefined
+                await client.finishCheck(
+                  repo,
+                  prevId,
+                  "neutral",
+                  `Superseded by ${targetSha.slice(0, 7)}`,
+                  `Review steered onto newer commit \`${targetSha.slice(0, 7)}\`.`,
+                )
+                const nextId = await client.startCheck(
+                  repo,
+                  targetSha,
+                  `Reviewing · ${label}`,
+                  `Reviewing commit \`${targetSha.slice(0, 7)}\` with ${label}.`,
+                )
+                if (checkSha === targetSha) checkId = nextId
+              })
+            }
+          },
         })
+      } catch (error) {
+        await pendingCheck
+        await client.finishCheck(
+          repo,
+          checkId,
+          "failure",
+          `Review failed · ${label}`,
+          error instanceof Error ? error.message : String(error),
+        )
+        throw error
       } finally {
         activeSteers.delete(prKey)
       }
+      await pendingCheck
       if (!result.steeredComplete) {
         log("Steer arrived after active turn finished; queueing follow-up", pr.html_url)
+        await client.finishCheck(
+          repo,
+          checkId,
+          "neutral",
+          `Superseded · ${label}`,
+          "Newer PR activity arrived as the review finished; follow-up review queued.",
+        )
         if (job) dirty.set(prKey, job)
         continue
       }
       targetContext = result.context
       key = digest([targetContext.event, reviewer])
+      findingCount = (result.review.highLevelFindings?.length ?? 0) + result.review.findings.length
       body = payload(
         targetContext.pr.head.sha,
         reviewer,
@@ -327,16 +385,35 @@ async function processPull(client: GitHub, repo: string, number: number, job?: R
     const current = await client.load(repo, number)
     if (current.eligible && current.event === targetContext.event && !current.receipts.has(key)) {
       try {
-        await client.request(targetContext.path + "/reviews", body)
+        const posted = await client.request<{ html_url?: string }>(targetContext.path + "/reviews", body)
         log("Reviewed", targetContext.pr.html_url, app?.botLogin ?? client.account, reviewer.model, body.event, body.comments.length, "inline")
+        const outcome = checkOutcome(body.event, findingCount, reviewer)
+        if (!checkId || checkSha !== targetContext.pr.head.sha) {
+          checkId = await client.startCheck(repo, targetContext.pr.head.sha, outcome.title, outcome.summary)
+        }
+        await client.finishCheck(repo, checkId, outcome.conclusion, outcome.title, outcome.summary, posted.html_url)
       } catch (error) {
         if (error instanceof HttpError && error.status >= 400 && error.status < 500 && error.status !== 429) {
           db.run("DELETE FROM drafts WHERE key=?", [key])
         }
+        await client.finishCheck(
+          repo,
+          checkId,
+          "failure",
+          `Review delivery failed · ${label}`,
+          error instanceof Error ? error.message : String(error),
+        )
         throw error
       }
     } else {
       log("Skipping stale or delivered review", targetContext.pr.html_url)
+      await client.finishCheck(
+        repo,
+        checkId,
+        "neutral",
+        `Superseded · ${label}`,
+        "Newer PR activity arrived before delivery.",
+      )
       if (job && current.eligible && current.event !== targetContext.event) dirty.set(prKey, job)
     }
     db.run("DELETE FROM drafts WHERE key=?", [key])

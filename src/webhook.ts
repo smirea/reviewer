@@ -108,6 +108,7 @@ export function appManifest(publicUrl: string, setupToken: string) {
     // Public allows installing on both smirea and smirea-ai; Reviewer ignores all other accounts.
     public: true,
     default_permissions: {
+      checks: "write",
       contents: "read",
       issues: "write",
       metadata: "read",
