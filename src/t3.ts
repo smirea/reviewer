@@ -107,8 +107,14 @@ Return the review via the required structured output tool.`
   }
   const [code, stdout, stderr] = await Promise.all([child.exited, outputText, errorText])
   if (!stdout) throw new Error(stderr || "T3 ended without a response")
-  const { threadId, output, error } = JSON.parse(stdout)
+  const { threadId, runId, output, error } = JSON.parse(stdout)
   if (threadId && threadId !== grouped) await groupThread(threadId)
+  if (threadId && runId) {
+    // A new message may have arrived since the CLI returned. Only settle our own turn.
+    await rpc("orchestration.dispatchCommand", {
+      type: "thread.settle", threadId, commandId: crypto.randomUUID(), expectedLatestRunId: runId,
+    }).catch(reason => console.error("T3 settlement", reason))
+  }
   if (code || !output) throw new Error(error || stderr || "T3 returned no review")
   return output
 }

@@ -8,7 +8,7 @@ Reviews post as `smirea-ai`. If GitHub returns 404 because that login cannot see
 
 Edit [reviewers.ts](reviewers.ts) to change the shared prompt or add reviewers with individual prompts and model options. Each reviewer runs in the **reviewer** group. Follow-ups on the same commit can reuse the previous thread. The default is Gemini 4 Neon at high effort. T3 reads GitHub's PR description, human discussion and file patches.
 
-T3 creates a temporary detached worktree at the exact PR head using the Mac’s fast checkout setting. Reviewer uses a matching clone in `~/code` when available. Otherwise it caches Git objects under `~/Library/Caches/reviewer`. Reviewers can inspect the entire repository and run local tests if useful. Reviewer removes the worktree when the turn ends. The review prompt requests read-only behavior and the T3 project determines actual tool permissions.
+T3 creates a temporary detached worktree at the exact PR head using the Mac’s fast checkout setting. Reviewer uses a matching clone in `~/code` when available. Otherwise it caches Git objects under `~/Library/Caches/reviewer`. Reviewers can inspect the entire repository and run local tests if useful. When a turn ends, Reviewer settles the T3 thread and removes the worktree and temporary inputs. A newer turn keeps the thread active. Settled reviews remain searchable. The review prompt requests read-only behavior and the T3 project determines actual tool permissions.
 
 ## Running locally
 
