@@ -43,36 +43,46 @@ interface Finding {
 }
 
 export interface Review {
-  answers: { commentId: number, body: string }[]
+  answers: string[]
   findings: Finding[]
 }
 
 const trusted = (role: string) => ["OWNER", "MEMBER", "COLLABORATOR"].includes(role)
 const mention = /(?<![\w@])@smirea(?:-ai)?(?![\w-])/i
 const receipt = /<!-- reviewer:([a-f0-9]{64}) -->/
+const effortKeys = new Set(["thought_level", "effort", "reasoningEffort", "reasoning_effort"])
 
 export function digest(value: unknown) {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex")
+}
+
+export function reviewerLabel(reviewer: Reviewer) {
+  const options = Object.entries(reviewer.options ?? {}).map(([k, v]) => effortKeys.has(k) ? String(v) : `${k}=${v}`)
+  return [reviewer.name, reviewer.model, ...options].filter(Boolean).join(" · ")
 }
 
 export function discussion(pr: Pull, comments: Message[], reviews: Message[], inline: Message[]) {
   const ours = reviews.filter(r => ["smirea", "smirea-ai"].includes(r.user?.login ?? "") && receipt.test(r.body ?? ""))
   const ids = new Set(ours.map(r => r.id))
   const timestamp = (m: Message) => m.updated_at ?? m.submitted_at ?? ""
-  const messages = [...comments, ...reviews, ...inline].filter(m => m.body?.trim() && m.user && m.user.type !== "Bot")
-    .sort((a,b) => timestamp(a).localeCompare(timestamp(b)))
+  const messages = [...comments, ...reviews, ...inline]
+    .filter(m => m.body?.trim() && m.user && m.user.type !== "Bot")
+    .sort((a, b) => timestamp(a).localeCompare(timestamp(b)))
   const human = messages.filter(m => !ours.includes(m) && !ids.has(m.pull_request_review_id ?? -1))
   const invited = (m: Message) => trusted(m.author_association) && mention.test(m.body!)
   const enrolled = trusted(pr.author_association) || ours.length > 0 || human.some(invited)
   const lastReview = ours.map(timestamp).sort().at(-1)
+  const newCommentIds = new Set(human.filter(m => !lastReview || timestamp(m) > lastReview).map(m => m.id))
   return {
     eligible: pr.state === "open" && !pr.draft && enrolled,
     messages,
-    newCommentIds: human.filter(m => !lastReview || timestamp(m) > lastReview).map(m => m.id),
-    // On first discovery acknowledge the invitation and fresh comments, not years of history.
+    lastReview,
+    newCommentIds,
+    hasNewDiscussion: !lastReview || newCommentIds.size > 0,
+    // On first discovery acknowledge the invitation and fresh comments, not older history.
     acknowledgements(started: string) {
       return human.filter(m =>
-        timestamp(m) >= (lastReview ?? started) || (!lastReview && invited(m))
+        lastReview ? timestamp(m) > lastReview : timestamp(m) >= started || invited(m)
       ).map(m => m.node_id)
     },
     event: digest([pr.html_url, pr.head.sha, human.map(m => [m.id, m.body, m.updated_at])]),
@@ -80,8 +90,8 @@ export function discussion(pr: Pull, comments: Message[], reviews: Message[], in
   }
 }
 
-// A unified hunk has two independent cursors. Context advances both.
-function changedLines(file: FilePatch) {
+// A unified hunk has two independent cursors. Context lines are valid inline anchors on RIGHT.
+function diffLines(file: FilePatch) {
   const lines = new Set<string>()
   let left = 0, right = 0
   for (const row of file.patch?.split("\n") ?? []) {
@@ -91,26 +101,38 @@ function changedLines(file: FilePatch) {
       right = Number(hunk[2])
     } else if (row.startsWith("-")) lines.add("LEFT:" + left++)
     else if (row.startsWith("+")) lines.add("RIGHT:" + right++)
-    else if (row.startsWith(" ")) { left++; right++ }
+    else if (row.startsWith(" ")) {
+      lines.add("RIGHT:" + right)
+      left++
+      right++
+    }
   }
   return lines
 }
 
-export function payload(head: string, reviewer: Reviewer, key: string, review: Review, files: FilePatch[], newCommentIds: number[]) {
-  const options = Object.entries(reviewer.options ?? {}).map(([k,v]) => k === "thought_level" ? v : `${k}=${v}`)
-  const model = [reviewer.model, ...options].join(" · ")
+export function payload(
+  head: string,
+  reviewer: Reviewer,
+  key: string,
+  review: Review,
+  files: FilePatch[],
+  allowAnswers = true,
+) {
   const count = review.findings.length
   const verdict = count ? `${count} finding${count === 1 ? "" : "s"}` : "No new findings"
-  const summary = [`**${verdict}** · ${model}`]
-  for (const answer of review.answers) {
-    if (newCommentIds.includes(answer.commentId)) summary.push(answer.body.trim())
+  const summary = [`**${verdict}** · ${reviewerLabel(reviewer)}`]
+  if (allowAnswers) {
+    for (const answer of review.answers) {
+      const text = answer.trim()
+      if (text) summary.push(text)
+    }
   }
-  const lines = new Map(files.map(f => [f.filename, changedLines(f)]))
+  const lines = new Map(files.map(f => [f.filename, diffLines(f)]))
   const comments = []
-  for (const {path, line, side, priority, body} of review.findings) {
+  for (const { path, line, side, priority, body } of review.findings) {
     const text = `**[${priority}]** ${body.trim()}`
     if (Number.isInteger(line) && line > 0 && lines.get(path)?.has(`${side}:${line}`)) {
-      comments.push({path, line, side, body: text})
+      comments.push({ path, line, side, body: text })
     } else {
       // Keep a misplaced finding without letting one bad anchor reject the whole review.
       summary.push(`${path} (${side} ${line}) — ${text}`)

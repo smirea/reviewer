@@ -5,15 +5,7 @@
   "properties": {
     "answers": {
       "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["commentId", "body"],
-        "properties": {
-          "commentId": { "type": "integer" },
-          "body": { "type": "string", "minLength": 1, "maxLength": 240 }
-        }
-      }
+      "items": { "type": "string", "minLength": 1 }
     },
     "findings": {
       "type": "array",
@@ -26,7 +18,7 @@
           "line": { "type": "integer" },
           "side": { "type": "string", "enum": ["LEFT", "RIGHT"] },
           "priority": { "type": "string", "enum": ["P0", "P1", "P2"] },
-          "body": { "type": "string", "minLength": 1, "maxLength": 400 }
+          "body": { "type": "string", "minLength": 1 }
         }
       }
     }

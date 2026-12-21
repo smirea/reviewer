@@ -1,6 +1,7 @@
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { rm } from "node:fs/promises"
+import { ensureProject } from "../src/t3"
 
 const home = homedir()
 const project = join(import.meta.dir, "..")
@@ -12,13 +13,13 @@ const log = join(home, "Library/Logs/reviewer.log")
 
 switch (Bun.argv[2]) {
   case "install": {
-    await Bun.$`t3 thread list --project ${project} --json`.quiet()
+    await ensureProject()
     const job = {
       Label: label,
       WorkingDirectory: project,
       ProgramArguments: [join(home, ".bun/bin/bun"), "--no-env-file", "src/index.ts", "run"],
       EnvironmentVariables: {
-        PATH: [join(home,".local/bin"), join(home,".bun/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].join(":"),
+        PATH: [join(home, ".local/bin"), join(home, ".bun/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].join(":"),
       },
       StartInterval: 60,
       RunAtLoad: true,
@@ -28,7 +29,8 @@ switch (Bun.argv[2]) {
     const input = new Blob([JSON.stringify(job)])
     await Bun.$`plutil -convert xml1 -o ${file} - < ${input}`
     const loaded = await Bun.$`launchctl print ${service}`.quiet().nothrow()
-    if (loaded.exitCode !== 0) await Bun.$`launchctl bootstrap ${domain} ${file}`
+    if (loaded.exitCode === 0) await Bun.$`launchctl bootout ${service}`.quiet().nothrow()
+    await Bun.$`launchctl bootstrap ${domain} ${file}`
     console.log("Reviewer installed. Log at", log)
     break
   }
@@ -37,7 +39,7 @@ switch (Bun.argv[2]) {
     break
   case "remove":
     await Bun.$`launchctl bootout ${service}`
-    await rm(file, {force:true})
+    await rm(file, { force: true })
     break
   default:
     throw new Error("Usage: bun run service install | status | remove")

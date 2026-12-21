@@ -1,47 +1,61 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import type { Context, GitHub } from "./github"
-import type { FilePatch } from "./review"
+import { reviewerLabel, type FilePatch, type Message } from "./review"
 import { runReview } from "./t3"
 import { checkout } from "./checkout"
 import type { Reviewer } from "../reviewers"
 
-export async function examine(client: GitHub, context: Context, reviewer: Reviewer, preview: boolean, onStart: () => Promise<void>) {
-  const { pr, path, messages } = context
-  const files = await client.pages<FilePatch>(path + "/files")
-  const latest = await client.request<typeof pr>(path)
-  if (latest.head.sha !== pr.head.sha || latest.state !== "open" || latest.draft) return
-  if (files.length !== pr.changed_files) throw new Error("Incomplete GitHub file list")
+function formatMessage(m: Message) {
+  const location = m.path ? ` on ${m.path}${m.line ? `:${m.line}` : ""}` : ""
+  return `### @${m.user?.login ?? "unknown"}${location}\n${m.body!.trim()}`
+}
 
-  const folder = await mkdtemp(join(import.meta.dir, "../.cache/review-"))
-  const input = join(folder, "review.diff")
-  const label = pr.html_url.replace("https://github.com/", "").replace("/pull/", " #")
+export async function examine(
+  client: GitHub,
+  repo: string,
+  context: Context,
+  reviewer: Reviewer,
+  preview: boolean,
+  onStart: () => Promise<void>,
+) {
+  const { pr, path, messages, lastReview, newCommentIds } = context
+  await onStart()
+  const files = await client.pages<FilePatch>(path + "/files")
+
+  const earlier = lastReview ? messages.filter(m => !newCommentIds.has(m.id)) : []
+  const fresh = lastReview ? messages.filter(m => newCommentIds.has(m.id)) : messages
+  const sections = [
+    `# ${pr.title}`,
+    `${pr.html_url} at ${pr.head.sha}`,
+    pr.body?.trim() || "(no description)",
+  ]
+  if (earlier.length) {
+    sections.push("## Earlier discussion (already reviewed)\n\n" + earlier.map(formatMessage).join("\n\n"))
+  }
+  if (fresh.length) {
+    const heading = lastReview ? "## New comments" : "## Discussion"
+    sections.push(heading + "\n\n" + fresh.map(formatMessage).join("\n\n"))
+  }
+  const diffNote = files.length < pr.changed_files
+    ? ` (showing ${files.length} of ${pr.changed_files} files; inspect remaining files in the checkout)`
+    : ` (${files.length} files)`
+  sections.push(
+    `## Diff${diffNote}\n\n` + files.map(f => `${f.status} ${f.filename}\n${f.patch ?? "(patch omitted by GitHub; inspect in checkout)"}`).join("\n\n"),
+  )
+
+  const input = join(import.meta.dir, `../.cache/review-${crypto.randomUUID()}.md`)
+  const title = `${repo} #${pr.number} · ${reviewerLabel(reviewer)} · ${pr.head.sha.slice(0, 7)}${preview ? " · preview" : ""}`
   try {
-    const data = [
-      `${pr.html_url} at ${pr.head.sha}`,
-      pr.title, pr.body,
-      "Discussion, oldest first. Only answer questions in comments marked new.",
-      ...messages.map(m => JSON.stringify({
-        new: context.newCommentIds.includes(m.id),
-        id: m.id, author: m.user?.login, path: m.path, line: m.line, replyTo: m.in_reply_to_id, body: m.body,
-      })),
-      `Diff (${files.length} files)`,
-      ...files.map(f => [
-        `${f.status} ${JSON.stringify(f.filename)}`,
-        f.patch ?? "(GitHub omitted the patch)",
-      ].join("\n")),
-    ].join("\n\n")
-    await writeFile(input, data)
-    const title = `${label} · ${reviewer.model} · ${pr.head.sha.slice(0,7)}${preview ? " · preview" : ""}`
-    const tree = await checkout(pr)
+    await writeFile(input, sections.join("\n\n"))
+    const tree = await checkout(repo, pr, client.token)
     try {
-      await onStart()
       const review = await runReview(reviewer, title, input, tree.path)
       return { files, review }
     } finally {
       await tree.remove()
     }
   } finally {
-    await rm(folder, { recursive: true, force: true })
+    await rm(input, { force: true })
   }
 }
