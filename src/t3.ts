@@ -78,10 +78,18 @@ export async function rpc<T = void>(tag: string, payload: object): Promise<T> {
   })
 }
 
-function groupThread(threadId: string) {
+// T3 wakes a snoozed or settled thread on every message, so this has to follow each one we send.
+function snoozeThread(threadId: string) {
   return rpc("orchestration.dispatchCommand", {
+    type: "thread.snooze", commandId: crypto.randomUUID(), threadId, snoozedUntil: "9999-12-31T23:59:59.000Z",
+  }).catch(reason => console.error("T3 snooze", reason))
+}
+
+async function groupThread(threadId: string) {
+  await rpc("orchestration.dispatchCommand", {
     type: "thread.group.set", commandId: crypto.randomUUID(), threadId, group,
   }).catch(reason => console.error("T3 group", reason))
+  await snoozeThread(threadId)
 }
 
 type Thread = {
@@ -90,6 +98,7 @@ type Thread = {
   providerInstanceId?: string
   model?: string
   group?: { id: string }
+  latestRunId?: string | null
   waitingForInput: boolean
 }
 
@@ -100,13 +109,12 @@ async function threads(): Promise<Thread[]> {
 // Reuse the PR's persistent review thread across commits and follow-up comments.
 async function previousThread(title: string, reviewer: Reviewer) {
   if (title.endsWith(" · preview")) return
-  const thread = (await threads()).find(t =>
+  return (await threads()).find(t =>
     t.title === title &&
     t.providerInstanceId === reviewer.provider &&
     t.model === reviewer.model &&
     !t.waitingForInput
   )
-  return thread?.threadId
 }
 
 const ACTIVE_RUN_STATUSES = new Set(["preparing", "starting", "running", "waiting"])
@@ -131,6 +139,7 @@ export async function steerThread(threadId: string, text: string): Promise<strin
     deliveryIntent: "steer",
     dispatchMode: { type: "steer_active", targetRunId: activeRun.id },
   })
+  await snoozeThread(threadId)
   return messageId
 }
 
@@ -215,10 +224,10 @@ secondReviewed false.` : ""}
 Return the review via the structured output tool.`
   if (secondBrief) await writeFile(secondBriefPath, secondBrief)
   const prior = await previousThread(title, reviewer)
-  if (prior) onThread?.(prior)
+  if (prior) onThread?.(prior.threadId)
   // The brief goes through stdin: on the command line, a reviewer cleaning up with `pkill -f <checkout>` would match
   // the path in it and kill this CLI, losing the finished review.
-  const command = prior ? ["send", prior, "-"] : [
+  const command = prior ? ["send", prior.threadId, "-"] : [
     "start", project, "-", "--title", title,
     "--provider", reviewer.provider, "--model", reviewer.model, ...args,
   ]
@@ -229,15 +238,18 @@ Return the review via the structured output tool.`
   const outputText = new Response(child.stdout).text()
   const errorText = new Response(child.stderr).text()
 
-  // --wait only emits the ID at completion. Find & group new review threads quickly so live steers can reach them.
-  let grouped = prior
+  // --wait only emits the ID at completion. Find the new thread or run quickly, so live steers can reach it and it
+  // doesn't sit in the active list.
+  let grouped: string | undefined
   for (let attempt = 0; !grouped && attempt < 12; attempt++) {
     const waiter = sleep(500)
     const exited = await Promise.race([child.exited.then(() => true), waiter.promise])
     waiter.cancel()
     if (exited) break
     try {
-      const thread = (await threads()).find(t => t.title === title && !t.group)
+      const thread = (await threads()).find(t => prior
+        ? t.threadId === prior.threadId && t.latestRunId !== prior.latestRunId
+        : t.title === title && !t.group)
       if (!thread) continue
       await groupThread(thread.threadId)
       grouped = thread.threadId
@@ -258,7 +270,7 @@ Return the review via the structured output tool.`
     }).catch(reason => console.error("T3 settlement", reason))
   }
   if (code || !output) throw new Error(error || stderr || "T3 returned no review")
-  return { review: output, threadId: threadId ?? grouped }
+  return { review: output, threadId: threadId ?? prior?.threadId ?? grouped }
 }
 
 export async function selectReviewer(title: string, input: string): Promise<{ reviewer: ReviewerId, reason: string }> {
