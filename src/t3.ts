@@ -216,14 +216,16 @@ Return the review via the structured output tool.`
   if (secondBrief) await writeFile(secondBriefPath, secondBrief)
   const prior = await previousThread(title, reviewer)
   if (prior) onThread?.(prior)
-  const command = prior ? ["send", prior, brief] : [
-    "start", project, brief, "--title", title,
+  // The brief goes through stdin: on the command line, a reviewer cleaning up with `pkill -f <checkout>` would match
+  // the path in it and kill this CLI, losing the finished review.
+  const command = prior ? ["send", prior, "-"] : [
+    "start", project, "-", "--title", title,
     "--provider", reviewer.provider, "--model", reviewer.model, ...args,
   ]
   const child = Bun.spawn([
     "t3", "thread", ...command,
     "--output-schema", join(project, "src/schema.json"), "--wait", "--json",
-  ], { stdout: "pipe", stderr: "pipe", timeout: 30 * 60_000 })
+  ], { stdin: new Blob([brief]), stdout: "pipe", stderr: "pipe", timeout: 30 * 60_000 })
   const outputText = new Response(child.stdout).text()
   const errorText = new Response(child.stderr).text()
 
