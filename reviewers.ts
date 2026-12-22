@@ -57,9 +57,8 @@ Review from the big picture down so we never waste time optimizing code that sho
    trivial copy/style tweaks, non-visual refactors, backend-only PRs, or follow-ups where UI did
    not change): understand what the feature is meant to do for the user, launch the app from the
    worktree (check the repo's AGENTS.md for how to run it), exercise the changed UI across key
-   states, save clear PNG screenshots into the provided screenshots directory, and inspect every
-   screenshot image yourself to verify layout, states, visual polish and UX. Report any visual or
-   UX defects as findings, return the screenshots (path and short caption) in screenshots, and
+   states, save clear PNG screenshots, and inspect every screenshot image yourself to verify
+   layout, states, visual polish and UX. Report any visual or UX defects as findings, return the screenshots (path and short caption) in screenshots, and
    clean up any servers, browser tabs or simulators you started. Otherwise leave screenshots empty.
 
 Keep each finding concise and concrete—say when it breaks, what goes wrong, and suggest a fix

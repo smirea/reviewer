@@ -1,4 +1,5 @@
 import { mkdir, realpath, rm, writeFile } from "node:fs/promises"
+import { homedir } from "node:os"
 import { isAbsolute, join, resolve, sep } from "node:path"
 import { uploadAsset, type Context, type GitHub } from "./github"
 import { reviewerLabel, steerMessage, type FilePatch, type Message, type Screenshot, type UploadedScreenshot } from "./review"
@@ -36,15 +37,18 @@ function formatPacket(context: Context, files: FilePatch[]) {
   return sections.join("\n\n")
 }
 
+// T3's preview tools save here, so reviewers can return those paths without copying each file.
+const browserShots = join(homedir(), ".t3/userdata/browser-artifacts")
+
 async function resolveShotPath(shotsDir: string, rawPath: string): Promise<string | undefined> {
   const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(shotsDir, rawPath)
-  try {
-    const [realDir, realFile] = await Promise.all([realpath(shotsDir), realpath(candidate)])
-    if (!realFile.startsWith(realDir + sep)) return undefined
-    return realFile
-  } catch {
-    return undefined
+  const realFile = await realpath(candidate).catch(() => undefined)
+  if (!realFile) return undefined
+  for (const dir of [shotsDir, browserShots]) {
+    const realDir = await realpath(dir).catch(() => undefined)
+    if (realDir && realFile.startsWith(realDir + sep)) return realFile
   }
+  return undefined
 }
 
 async function uploadScreenshots(
@@ -177,6 +181,7 @@ export async function examine(
         tree.path,
         shotsDir,
         latestContext.pr.head.sha,
+        { lastReviewedSha: latestContext.lastReviewedSha, prepared: tree.prepared },
         discoveredId => {
           threadId = discoveredId
           if (pendingNotify && running) {

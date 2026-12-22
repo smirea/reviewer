@@ -1,8 +1,7 @@
 import { existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import type { Pull } from "./review"
-import { rpc } from "./t3"
+import { trusted, type Pull } from "./review"
 
 async function repository(owner: string, name: string) {
   const home = homedir()
@@ -42,10 +41,22 @@ export async function checkout(repo: string, pr: Pull, token: string) {
   const cwd = await repository(owner, name)
   const refName = pr.head.sha
   await ensureCommit(cwd, owner, name, pr.number, refName, token)
-  const { worktree: { path } } = await rpc<{ worktree: { path: string } }>("vcs.createWorktree", {
-    cwd, refName, path: null,
-  })
-  const remove = () => rpc("vcs.removeWorktree", { cwd, path, force: true })
+  // A short name with no SHA in it: reviewers "corrected" T3's cut-off SHA names to the full SHA and missed every file.
+  const path = join(homedir(), ".t3/worktrees", name, `pr-${pr.number}-${crypto.randomUUID().slice(0, 8)}`)
+  await Bun.$`git -C ${cwd} worktree add --detach ${path} ${refName}`.quiet()
+  // Install dependencies and local env files while the reviewer reads the diff. Setup runs the PR's own
+  // scripts, so an outside contributor's PR is left alone.
+  const setup = trusted(pr.author_association) && Bun.which("agent-t3-worktree")
+    ? Bun.$`agent-t3-worktree setup`.cwd(path).quiet().nothrow().then(result => {
+      if (result.exitCode) console.error("Worktree setup failed", path, result.stderr.toString().trim().slice(-500))
+    })
+    : undefined
+  const remove = async () => {
+    await setup
+    // A failed cleanup must not throw away a finished review.
+    const removed = await Bun.$`git -C ${cwd} worktree remove --force ${path}`.quiet().nothrow()
+    if (removed.exitCode) console.error("Worktree removal failed", path, removed.stderr.toString().trim())
+  }
   const update = async (sha: string, freshToken: string) => {
     await ensureCommit(cwd, owner, name, pr.number, sha, freshToken)
     await Bun.$`git -C ${path} checkout --detach --force ${sha}`.quiet()
@@ -55,7 +66,7 @@ export async function checkout(repo: string, pr: Pull, token: string) {
   try {
     const actual = (await Bun.$`git -C ${path} rev-parse HEAD`.text()).trim()
     if (actual !== refName) throw new Error(`Expected ${refName}, got ${actual}`)
-    return { path, update, remove }
+    return { path, update, remove, prepared: !!setup }
   } catch (error) {
     await remove()
     throw error

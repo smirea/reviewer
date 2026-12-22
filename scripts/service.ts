@@ -18,6 +18,7 @@ const appLog = join(home, "Library/Logs/reviewer.log")
 const tunnelLog = join(home, "Library/Logs/reviewer-tunnel.log")
 
 const pathEnv = [
+  join(home, "bin"),
   join(home, ".local/bin"),
   join(home, ".bun/bin"),
   "/opt/homebrew/bin",
