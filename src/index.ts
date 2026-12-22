@@ -376,6 +376,7 @@ async function processPull(client: GitHub, repo: string, number: number, job?: R
         result.files,
         targetContext.hasNewDiscussion,
         result.screenshots,
+        result.second,
       )
       if (preview) {
         console.log(JSON.stringify(body, null, 2))

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { reviewers } from "../reviewers"
-import { checkOutcome, discussion, inferPriorReviewers, payload, reviewerFromTags, steerMessage, type Message, type Pull } from "./review"
+import { checkOutcome, discussion, hasMultiReview, inferPriorReviewers, isLargePr, payload, pickSecondReviewer, reviewerFromTags, steerMessage, type Message, type Pull } from "./review"
 
 const pr: Pull = {
   node_id: "pr", number: 1, title: "", body: null, html_url: "https://github.com/me/app/pull/1",
@@ -184,4 +184,39 @@ test("Commit tags pick a reviewer from the other model family only when every co
   expect(pick("feat: a (by antigravity/gemini-4-neon)", "fix: b (by claude-code/claude-opus-5-5)")).toBeUndefined()
   expect(pick("feat: a (by antigravity/gemini-4-neon)", "fix: untagged")).toBeUndefined()
   expect(pick()).toBeUndefined()
+})
+
+test("A PR is large above 2000 changed source lines or at 40 source files, without counting fixtures, assets, docs or lockfiles", () => {
+  const file = (filename: string, changes: number) => ({ filename, status: "modified", changes })
+  expect(isLargePr([file("src/a.ts", 1500), file("app/B.swift", 501)])).toBe(true)
+  expect(isLargePr([file("src/a.ts", 2000)])).toBe(false)
+  expect(isLargePr([
+    file("src/a.ts", 100), file("test/fixtures/big.ts", 9000), file("src/env.generated.ts", 9000),
+    file("bun.lock", 9000), file("docs/plan.md", 9000), file("assets/map.svg", 9000),
+  ])).toBe(false)
+  expect(isLargePr(Array.from({ length: 40 }, (_, i) => file(`src/${i}.ts`, 0)))).toBe(true)
+})
+
+test("The second reviewer comes from a family that neither leads the review nor wrote the PR", () => {
+  const second = (lead: "opus" | "neon", tag: string) =>
+    pickSecondReviewer(reviewers[lead], [{ sha: "a", commit: { message: `feat: a (by ${tag})` } }]).model
+  expect(second("opus", "antigravity/gemini-4-neon")).toStartWith("gpt")
+  expect(second("neon", "claude-code/claude-opus-5-6")).toStartWith("gpt")
+  expect(second("neon", "codex/gpt-6-3-astra")).toStartWith("claude")
+})
+
+test("A review counts as a multi-review, and keeps its lead, only when the second reviewer's findings arrived", () => {
+  const review = {
+    answers: [], highLevelFindings: [],
+    findings: [{ path: "a", line: 1, side: "RIGHT", priority: "P1", body: "bug", foundBy: "second" }] as const,
+  }
+  const body = (secondReviewed: boolean, findings = [...review.findings]) =>
+    payload("abc", reviewers.neon, "key", { ...review, findings, secondReviewed }, [], true, [], reviewers.opus).body
+  expect(hasMultiReview([body(true)])).toBe(true)
+  expect(hasMultiReview([body(false)])).toBe(false)
+  expect(body(true)).toContain("found by claude-opus-5-5")
+  expect(body(false)).not.toContain("found by")
+  for (const header of [body(true), body(true, []), body(false, [])]) {
+    expect(inferPriorReviewers([header], Object.values(reviewers))).toEqual([reviewers.neon])
+  }
 })

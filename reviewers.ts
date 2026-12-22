@@ -26,6 +26,21 @@ export const reviewers = {
 } satisfies Record<string, Reviewer>
 
 export type ReviewerId = keyof typeof reviewers
+
+export type Family = "gemini" | "claude" | "gpt" | "other"
+
+// Large PRs get a second reviewer, from the first family here that neither leads the review nor wrote the PR.
+export const secondReviewers: { family: Family, reviewer: Reviewer }[] = [
+  {
+    family: "gpt",
+    reviewer: { provider: "codex", model: "gpt-6.3-astra", options: { reasoningEffort: "high" } },
+  },
+  { family: "claude", reviewer: reviewers.opus },
+  { family: "gemini", reviewer: reviewers.neon },
+]
+
+// Changed lines (or files, for wide refactors) of source code. Fixtures, assets, docs and generated files don't count.
+export const largePr = { lines: 2000, files: 40 }
 export const defaultReviewer: ReviewerId = "neon"
 
 export const selectorPrompt = `

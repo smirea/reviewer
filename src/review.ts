@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import type { Reviewer, ReviewerId } from "../reviewers"
+import { largePr, secondReviewers, type Family, type Reviewer, type ReviewerId } from "../reviewers"
 
 export interface Message {
   node_id: string
@@ -34,6 +34,7 @@ export interface FilePatch {
   filename: string
   patch?: string
   status: string
+  changes?: number
 }
 
 export interface Commit {
@@ -45,8 +46,11 @@ export interface Commit {
   author?: { login?: string } | null
 }
 
+type FoundBy = "lead" | "second" | "both"
+
 interface HighLevelFinding {
   priority: "P0" | "P1" | "P2"
+  foundBy?: FoundBy
   body: string
 }
 
@@ -55,6 +59,7 @@ interface Finding {
   line: number
   side: "LEFT" | "RIGHT"
   priority: "P0" | "P1" | "P2"
+  foundBy?: FoundBy
   body: string
 }
 
@@ -74,6 +79,7 @@ export interface Review {
   highLevelFindings?: HighLevelFinding[]
   findings: Finding[]
   screenshots?: Screenshot[]
+  secondReviewed?: boolean
 }
 
 export const trusted = (role: string) => ["OWNER", "MEMBER", "COLLABORATOR"].includes(role)
@@ -100,23 +106,54 @@ export function inferPriorReviewers(priorBodies: string[], candidates: Reviewer[
   const headers = priorBodies.map(body => (body.split("\n", 1)[0] ?? "").trim())
   const matched = candidates.filter(candidate => {
     const label = reviewerLabel(candidate)
-    return headers.some(header => header === label || header.includes(`· ${label}`))
+    return headers.some(header => header === label || header.startsWith(`${label} · `) || header.includes(`· ${label}`))
   })
   return matched.length ? matched : undefined
 }
 
-// Commit subjects end in "(by harness/model)". When every commit agrees on the family there is nothing
-// left for the selector model to decide.
-export function reviewerFromTags(commits: Commit[]): ReviewerId | undefined {
-  const picks = new Set(commits
+function modelFamily(name: string): Family {
+  if (/gemini|antigravity/i.test(name)) return "gemini"
+  if (/claude/i.test(name)) return "claude"
+  return /gpt|codex/i.test(name) ? "gpt" : "other"
+}
+
+// Commit subjects end in "(by harness/model)". An untagged commit is undefined; merges say nothing about the author.
+function authorFamilies(commits: Commit[]) {
+  return new Set(commits
     .map(c => c.commit.message.split("\n", 1)[0]!.trim())
     .filter(subject => !/^Merge (branch|pull request|remote-tracking branch) /.test(subject))
     .map(subject => {
       const tag = /\(by ([\w.-]+\/[\w.-]+)\)$/i.exec(subject)?.[1]
-      return tag && (/gemini|antigravity/i.test(tag) ? "opus" : "neon")
+      return tag && modelFamily(tag)
     }))
+}
+
+// When every commit agrees on the author there is nothing left for the selector model to decide.
+export function reviewerFromTags(commits: Commit[]): ReviewerId | undefined {
+  const picks = new Set([...authorFamilies(commits)].map(family => family && (family === "gemini" ? "opus" : "neon")))
   const [pick] = picks
   return picks.size === 1 && pick ? pick : undefined
+}
+
+const sourceFile = /\.(?:[cm]?[jt]sx?|svelte|vue|astro|html|s?css|swift|kts?|java|py|rb|go|rs|c|cc|cpp|h|hpp|m|mm|metal|sql|sh)$/i
+const notSource = /(?:^|\/)(?:__)?(?:fixtures?|snapshots?|mocks?|generated|vendor|dist|build|assets|public|static|seeds?)(?:__)?\/|\.(?:min|gen|generated|snap|d)\./i
+
+export function isLargePr(files: FilePatch[]) {
+  const source = files.filter(f => sourceFile.test(f.filename) && !notSource.test(f.filename))
+  return source.length >= largePr.files || source.reduce((sum, f) => sum + (f.changes ?? 0), 0) > largePr.lines
+}
+
+export function pickSecondReviewer(lead: Reviewer, commits: Commit[]): Reviewer {
+  const authors = authorFamilies(commits)
+  const others = secondReviewers.filter(r => r.family !== modelFamily(lead.model))
+  return (others.find(r => !authors.has(r.family)) ?? others[0]!).reviewer
+}
+
+const multiReview = "**multi-review** with"
+
+// The fix rounds after a two-model review go to the lead alone.
+export function hasMultiReview(priorBodies: string[]) {
+  return priorBodies.some(body => body.split("\n", 1)[0]!.includes(multiReview))
 }
 
 export function classificationInput(pr: Pull, commits: Commit[], messages: Message[]) {
@@ -205,17 +242,29 @@ export function payload(
   files: FilePatch[],
   allowAnswers = true,
   screenshots: UploadedScreenshot[] = [],
+  second?: Reviewer,
 ) {
   const highLevel = review.highLevelFindings ?? []
   const count = highLevel.length + review.findings.length
   const event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT" =
     count > 0 ? "REQUEST_CHANGES" : review.approve === false ? "COMMENT" : "APPROVE"
   const label = reviewerLabel(reviewer)
-  const header = count ? `**${count} finding${count === 1 ? "" : "s"}** · ${label}` : label
+  const parts = [label]
+  if (count) parts.unshift(`**${count} finding${count === 1 ? "" : "s"}**`)
+  // Only claim a second opinion that arrived.
+  const compared = second && review.secondReviewed ? second : undefined
+  if (compared) parts.push(`${multiReview} ${reviewerLabel(compared)}`)
+  else if (second) parts.push(`second reviewer (${reviewerLabel(second)}) unavailable`)
+  const header = parts.join(" · ")
+  const credit = (foundBy?: FoundBy) => {
+    if (!compared || !foundBy) return ""
+    const names = { lead: reviewer.model, second: compared.model, both: `both ${reviewer.model} and ${compared.model}` }
+    return `\n\n_Multi-review: found by ${names[foundBy]}_`
+  }
   const summary = [header]
-  for (const { priority, body } of highLevel) {
+  for (const { priority, body, foundBy } of highLevel) {
     const text = body.trim()
-    if (text) summary.push(`**[${priority}]** ${text}`)
+    if (text) summary.push(`**[${priority}]** ${text}${credit(foundBy)}`)
   }
   if (allowAnswers) {
     for (const answer of review.answers) {
@@ -225,8 +274,8 @@ export function payload(
   }
   const lines = new Map(files.map(f => [f.filename, diffLines(f)]))
   const comments = []
-  for (const { path, line, side, priority, body } of review.findings) {
-    const text = `**[${priority}]** ${body.trim()}`
+  for (const { path, line, side, priority, body, foundBy } of review.findings) {
+    const text = `**[${priority}]** ${body.trim()}${credit(foundBy)}`
     if (Number.isInteger(line) && line > 0 && lines.get(path)?.has(`${side}:${line}`)) {
       comments.push({ path, line, side, body: text })
     } else {

@@ -2,7 +2,7 @@ import { mkdir, realpath, rm, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { isAbsolute, join, resolve, sep } from "node:path"
 import { uploadAsset, type Context, type GitHub } from "./github"
-import { reviewerLabel, steerMessage, type FilePatch, type Message, type Screenshot, type UploadedScreenshot } from "./review"
+import { hasMultiReview, isLargePr, pickSecondReviewer, reviewerLabel, steerMessage, type FilePatch, type Message, type Screenshot, type UploadedScreenshot } from "./review"
 import { runReview, steerJoinedRun, steerThread } from "./t3"
 import { checkout } from "./checkout"
 import type { Reviewer } from "../reviewers"
@@ -103,6 +103,9 @@ export async function examine(
   await hooks.onStart()
   let latestContext = context
   let latestFiles = await client.pages<FilePatch>(context.path + "/files")
+  const second = isLargePr(latestFiles) && !hasMultiReview(context.priorBodies)
+    ? pickSecondReviewer(reviewer, await client.commits(repo, context.pr.number))
+    : undefined
 
   const id = crypto.randomUUID()
   const input = join(import.meta.dir, `../.cache/review-${id}.md`)
@@ -181,7 +184,7 @@ export async function examine(
         tree.path,
         shotsDir,
         latestContext.pr.head.sha,
-        { lastReviewedSha: latestContext.lastReviewedSha, prepared: tree.prepared },
+        { lastReviewedSha: latestContext.lastReviewedSha, prepared: tree.prepared, second },
         discoveredId => {
           threadId = discoveredId
           if (pendingNotify && running) {
@@ -206,13 +209,14 @@ export async function examine(
         review.screenshots ?? [],
         preview,
       )
-      return { context: latestContext, files: latestFiles, review, screenshots, steeredComplete }
+      return { context: latestContext, files: latestFiles, review, screenshots, steeredComplete, second }
     } finally {
       await tree.remove()
     }
   } finally {
     await Promise.all([
       rm(input, { force: true }),
+      rm(input.replace(/\.md$/, "-second.md"), { force: true }),
       rm(shotsDir, { recursive: true, force: true }),
     ])
   }
