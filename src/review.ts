@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import type { Reviewer } from "../reviewers"
+import type { Reviewer, ReviewerId } from "../reviewers"
 
 export interface Message {
   node_id: string
@@ -9,6 +9,7 @@ export interface Message {
   author_association: string
   updated_at?: string
   submitted_at?: string
+  commit_id?: string
   pull_request_review_id?: number
   path?: string
   line?: number | null
@@ -75,7 +76,7 @@ export interface Review {
   screenshots?: Screenshot[]
 }
 
-const trusted = (role: string) => ["OWNER", "MEMBER", "COLLABORATOR"].includes(role)
+export const trusted = (role: string) => ["OWNER", "MEMBER", "COLLABORATOR"].includes(role)
 const receipt = /<!-- reviewer:([a-f0-9]{64}) -->/
 const effortKeys = new Set(["thought_level", "effort", "reasoningEffort", "reasoning_effort"])
 
@@ -102,6 +103,20 @@ export function inferPriorReviewers(priorBodies: string[], candidates: Reviewer[
     return headers.some(header => header === label || header.includes(`· ${label}`))
   })
   return matched.length ? matched : undefined
+}
+
+// Commit subjects end in "(by harness/model)". When every commit agrees on the family there is nothing
+// left for the selector model to decide.
+export function reviewerFromTags(commits: Commit[]): ReviewerId | undefined {
+  const picks = new Set(commits
+    .map(c => c.commit.message.split("\n", 1)[0]!.trim())
+    .filter(subject => !/^Merge (branch|pull request|remote-tracking branch) /.test(subject))
+    .map(subject => {
+      const tag = /\(by ([\w.-]+\/[\w.-]+)\)$/i.exec(subject)?.[1]
+      return tag && (/gemini|antigravity/i.test(tag) ? "opus" : "neon")
+    }))
+  const [pick] = picks
+  return picks.size === 1 && pick ? pick : undefined
 }
 
 export function classificationInput(pr: Pull, commits: Commit[], messages: Message[]) {
@@ -139,13 +154,15 @@ export function discussion(pr: Pull, comments: Message[], reviews: Message[], in
   const mention = mentionPattern(appSlug)
   const invited = (m: Message) => trusted(m.author_association) && mention.test(m.body!)
   const enrolled = trusted(pr.author_association) || ours.length > 0 || human.some(invited)
-  const lastReview = ours.map(timestamp).sort().at(-1)
+  const latest = ours.toSorted((a, b) => timestamp(a).localeCompare(timestamp(b))).at(-1)
+  const lastReview = latest && timestamp(latest)
   const newCommentIds = new Set(human.filter(m => !lastReview || timestamp(m) > lastReview).map(m => m.id))
   return {
     eligible: pr.state === "open" && !pr.draft && enrolled,
     messages,
     human,
     lastReview,
+    lastReviewedSha: latest?.commit_id,
     newCommentIds,
     hasNewDiscussion: !lastReview || newCommentIds.size > 0,
     // On first discovery acknowledge the invitation and fresh comments, not older history.

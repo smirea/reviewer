@@ -7,7 +7,7 @@ import { defaultReviewer, prompt, reviewers, selector, selectorPrompt, type Revi
 import env from "./env"
 import { createApp, HttpError, login, readAppConfig, type AppConfig, type Context, type GitHub, type GitHubApp } from "./github"
 import { examine } from "./packet"
-import { classificationInput, checkOutcome, digest, inferPriorReviewers, payload, reviewerLabel } from "./review"
+import { classificationInput, checkOutcome, digest, inferPriorReviewers, payload, reviewerFromTags, reviewerLabel } from "./review"
 import { selectReviewer } from "./t3"
 import { appManifest, exchangeManifestCode, isAllowedAccount, parseWebhook, setupPageHtml, verifySignature } from "./webhook"
 
@@ -242,8 +242,10 @@ async function resolveReviewers(
   let choice: { reviewer: ReviewerId, reason: string } = { reviewer: defaultReviewer, reason: "default fallback" }
   try {
     const commits = await client.commits(repo, number).catch(() => [])
-    const input = classificationInput(context.pr, commits, context.messages)
-    choice = await selectReviewer(`${repo} #${number}`, input)
+    const tagged = reviewerFromTags(commits)
+    choice = tagged
+      ? { reviewer: tagged, reason: "every commit is tagged with the same model family" }
+      : await selectReviewer(`${repo} #${number}`, classificationInput(context.pr, commits, context.messages))
   } catch (error) {
     console.error(new Date().toISOString(), "Reviewer selection failed, using default:", error)
   }

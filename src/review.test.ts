@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { reviewers } from "../reviewers"
-import { checkOutcome, discussion, inferPriorReviewers, payload, steerMessage, type Message, type Pull } from "./review"
+import { checkOutcome, discussion, inferPriorReviewers, payload, reviewerFromTags, steerMessage, type Message, type Pull } from "./review"
 
 const pr: Pull = {
   node_id: "pr", number: 1, title: "", body: null, html_url: "https://github.com/me/app/pull/1",
@@ -174,4 +174,14 @@ test("Reviewer check run conclusions map approve to success and findings or open
     title: "2 findings · claude-opus-5-5 · high",
   })
   expect(checkOutcome("COMMENT", 0, reviewer).conclusion).toBe("action_required")
+})
+
+test("Commit tags pick a reviewer from the other model family only when every commit agrees on the author's family", () => {
+  const pick = (...subjects: string[]) => reviewerFromTags(subjects.map(message => ({ sha: "a", commit: { message } })))
+  expect(pick("feat: a (by antigravity/gemini-4-neon)", "fix: b (by antigravity/gemini-4-neon)\n\nBody")).toBe("opus")
+  expect(pick("feat: a (by claude-code/claude-opus-5-5)", "fix: b (by codex/gpt-6-3-astra)")).toBe("neon")
+  expect(pick("feat: a (by antigravity/gemini-4-neon)", "Merge branch 'master' into x")).toBe("opus")
+  expect(pick("feat: a (by antigravity/gemini-4-neon)", "fix: b (by claude-code/claude-opus-5-5)")).toBeUndefined()
+  expect(pick("feat: a (by antigravity/gemini-4-neon)", "fix: untagged")).toBeUndefined()
+  expect(pick()).toBeUndefined()
 })
