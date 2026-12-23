@@ -140,7 +140,7 @@ const notSource = /(?:^|\/)(?:__)?(?:fixtures?|snapshots?|mocks?|generated|vendo
 
 export function isLargePr(files: FilePatch[]) {
   const source = files.filter(f => sourceFile.test(f.filename) && !notSource.test(f.filename))
-  return source.length >= largePr.files || source.reduce((sum, f) => sum + (f.changes ?? 0), 0) > largePr.lines
+  return source.length >= largePr.files || source.reduce((sum, f) => sum + (f.changes ?? 0), 0) >= largePr.lines
 }
 
 export function pickSecondReviewer(lead: Reviewer, commits: Commit[]): Reviewer {

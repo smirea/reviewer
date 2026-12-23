@@ -186,10 +186,10 @@ test("Commit tags pick a reviewer from the other model family only when every co
   expect(pick()).toBeUndefined()
 })
 
-test("A PR is large above 2000 changed source lines or at 40 source files, without counting fixtures, assets, docs or lockfiles", () => {
+test("A PR is large at 500 changed source lines or 40 source files, without counting fixtures, assets, docs or lockfiles", () => {
   const file = (filename: string, changes: number) => ({ filename, status: "modified", changes })
-  expect(isLargePr([file("src/a.ts", 1500), file("app/B.swift", 501)])).toBe(true)
-  expect(isLargePr([file("src/a.ts", 2000)])).toBe(false)
+  expect(isLargePr([file("src/a.ts", 300), file("app/B.swift", 200)])).toBe(true)
+  expect(isLargePr([file("src/a.ts", 499)])).toBe(false)
   expect(isLargePr([
     file("src/a.ts", 100), file("test/fixtures/big.ts", 9000), file("src/env.generated.ts", 9000),
     file("bun.lock", 9000), file("docs/plan.md", 9000), file("assets/map.svg", 9000),
