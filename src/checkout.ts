@@ -54,6 +54,14 @@ export async function checkout(repo: string, pr: Pull, token: string) {
   const remove = async () => {
     await setup
     // A failed cleanup must not throw away a finished review.
+    if (existsSync(path) && Bun.which("agent-t3-worktree")) {
+      const settled = await Bun.$`agent-t3-worktree settle`.cwd(path).quiet().nothrow()
+      if (settled.exitCode) console.error("Worktree settle failed", path, settled.stderr.toString().trim().slice(-500))
+    }
+    if (Bun.which("agent-simulator")) {
+      const sim = await Bun.$`agent-simulator remove ${path}`.quiet().nothrow()
+      if (sim.exitCode) console.error("Simulator removal failed", path, sim.stderr.toString().trim().slice(-500))
+    }
     const removed = await Bun.$`git -C ${cwd} worktree remove --force ${path}`.quiet().nothrow()
     if (removed.exitCode) console.error("Worktree removal failed", path, removed.stderr.toString().trim())
   }
