@@ -40,7 +40,7 @@ export const secondReviewers: { family: Family, reviewer: Reviewer }[] = [
 ]
 
 // Changed lines (additions + deletions) or files (for wide refactors) of source code. Fixtures, assets, docs and generated files don't count.
-export const largePr = { lines: 500, files: 40 }
+export const largePr = { lines: 500, files: 20 }
 export const defaultReviewer: ReviewerId = "neon"
 
 export const selectorPrompt = `
