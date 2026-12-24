@@ -20,8 +20,13 @@ export const reviewers = {
   },
   opus: {
     provider: "claudeAgent",
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
     options: { effort: "high" },
+  },
+  astra: {
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    options: { reasoningEffort: "high" },
   },
 } satisfies Record<string, Reviewer>
 
@@ -31,10 +36,7 @@ export type Family = "gemini" | "claude" | "gpt" | "other"
 
 // Large PRs get a second reviewer, from the first family here that neither leads the review nor wrote the PR.
 export const secondReviewers: { family: Family, reviewer: Reviewer }[] = [
-  {
-    family: "gpt",
-    reviewer: { provider: "codex", model: "gpt-6.3-astra", options: { reasoningEffort: "high" } },
-  },
+  { family: "gpt", reviewer: reviewers.astra },
   { family: "claude", reviewer: reviewers.opus },
   { family: "gemini", reviewer: reviewers.neon },
 ]
@@ -47,6 +49,7 @@ export const selectorPrompt = `
 Choose which reviewer should review this pull request so a different model family than the source implementation reviews it.
 - Pick "opus" (Claude Opus 5.6, high effort) when a Gemini model wrote the PR.
 - Pick "neon" (Gemini 4 Neon, high effort) otherwise: when a non-Gemini model wrote it, when it looks human-authored, or when you cannot tell.
+- Do not pick "astra" as the lead reviewer; it is reserved for dual review.
 - Commits usually tag the model at the end of the subject line like "(by antigravity/gemini-4-neon)", "(by claude-code/claude-opus-5-6)", or "(by codex/gpt-6-3-astra)", or mention it in trailers, the PR description, or comments.
 - If multiple models worked on the PR, make a best guess for which one did the most work—and when unsure or split, err toward the first model that wrote the initial commits (e.g., if a Gemini model wrote the first commits, pick "opus"; otherwise pick "neon").
 `

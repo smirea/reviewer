@@ -105,11 +105,11 @@ test("Answers are published only when there is new discussion since the last rev
 
 test("Prior GitHub review headers recover the locked reviewer model without re-selecting", () => {
   const candidates = Object.values(reviewers)
-  expect(inferPriorReviewers(["claude-opus-5-5 · high\n\n<!-- reviewer:abc -->"], candidates))
+  expect(inferPriorReviewers([`${reviewers.opus.model} · high\n\n<!-- reviewer:abc -->`], candidates))
     .toEqual([reviewers.opus])
-  expect(inferPriorReviewers(["**No new findings** · claude-opus-5-5 · high\n\n<!-- reviewer:abc -->"], candidates))
+  expect(inferPriorReviewers([`**No new findings** · ${reviewers.opus.model} · high\n\n<!-- reviewer:abc -->`], candidates))
     .toEqual([reviewers.opus])
-  expect(inferPriorReviewers(["**1 finding** · gemini-4-neon · high\n\n<!-- reviewer:abc -->"], candidates))
+  expect(inferPriorReviewers([`**1 finding** · ${reviewers.neon.model} · high\n\n<!-- reviewer:abc -->`], candidates))
     .toEqual([reviewers.neon])
   expect(inferPriorReviewers([], candidates)).toBeUndefined()
 })
@@ -238,7 +238,7 @@ test("A review counts as a multi-review, and keeps its lead, only when the secon
     payload("abc", reviewers.neon, "key", { ...review, findings, secondReviewed }, [], true, [], reviewers.opus).body
   expect(hasMultiReview([body(true)])).toBe(true)
   expect(hasMultiReview([body(false)])).toBe(false)
-  expect(body(true)).toContain("found by claude-opus-5-5")
+  expect(body(true)).toContain(`found by ${reviewers.opus.model}`)
   expect(body(false)).not.toContain("found by")
   for (const header of [body(true), body(true, []), body(false, [])]) {
     expect(inferPriorReviewers([header], Object.values(reviewers))).toEqual([reviewers.neon])
