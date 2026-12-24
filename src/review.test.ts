@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { reviewers } from "../reviewers"
-import { checkOutcome, discussion, hasMultiReview, inferPriorReviewers, isLargePr, payload, pickSecondReviewer, reviewerFromTags, steerMessage, type Message, type Pull } from "./review"
+import { checkOutcome, discussion, hasMultiReview, inferPriorReviewers, isLargePr, needsFreshReview, payload, pickSecondReviewer, reviewerFromTags, steerMessage, type Message, type Pull } from "./review"
 
 const pr: Pull = {
   node_id: "pr", number: 1, title: "", body: null, html_url: "https://github.com/me/app/pull/1",
@@ -208,6 +208,25 @@ test("The second reviewer comes from a family that neither leads the review nor 
   expect(second("opus", "antigravity/gemini-4-neon")).toStartWith("gpt")
   expect(second("neon", "claude-code/claude-opus-5-6")).toStartWith("gpt")
   expect(second("neon", "codex/gpt-6-3-astra")).toStartWith("claude")
+})
+
+test("A large PR gets exactly one fresh review, when the fixes for its first multi-review are about to be approved", () => {
+  const clean = { verdicts, approve: true, answers: [], highLevelFindings: [], findings: [], secondReviewed: true }
+  const found = { ...clean, highLevelFindings: [{ priority: "P1" as const, body: "bug" }] }
+  const large = [{ filename: "src/a.ts", status: "modified", changes: 500 }]
+  const multi = (review: typeof clean | typeof found) =>
+    payload("abc", reviewers.neon, "key", review, [], true, [], reviewers.opus).body
+  const solo = payload("abc", reviewers.neon, "key", found, []).body
+
+  expect(needsFreshReview(clean, large, [multi(found)])).toBe(true)
+  expect(needsFreshReview(clean, large, [multi(found), solo])).toBe(true)
+  expect(needsFreshReview(found, large, [multi(found)])).toBe(false)
+  expect(needsFreshReview({ ...clean, approve: false }, large, [multi(found)])).toBe(false)
+  expect(needsFreshReview(clean, [{ ...large[0]!, changes: 10 }], [multi(found)])).toBe(false)
+  expect(needsFreshReview(clean, large, [])).toBe(false)
+  expect(needsFreshReview(clean, large, [multi(clean)])).toBe(false)
+  expect(needsFreshReview(clean, large, [multi(found), multi(found)])).toBe(false)
+  expect(needsFreshReview(clean, large, [multi(found), multi(clean)])).toBe(false)
 })
 
 test("A review counts as a multi-review, and keeps its lead, only when the second reviewer's findings arrived", () => {

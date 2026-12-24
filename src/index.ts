@@ -6,8 +6,8 @@ import { join } from "node:path"
 import { defaultReviewer, prompt, reviewers, selector, selectorPrompt, type Reviewer, type ReviewerId } from "../reviewers"
 import env from "./env"
 import { createApp, HttpError, login, readAppConfig, type AppConfig, type Context, type GitHub, type GitHubApp } from "./github"
-import { examine } from "./packet"
-import { classificationInput, checkOutcome, digest, inferPriorReviewers, payload, reviewerFromTags, reviewerLabel } from "./review"
+import { examine, type ExamineHooks } from "./packet"
+import { classificationInput, checkOutcome, digest, inferPriorReviewers, needsFreshReview, payload, reviewerFromTags, reviewerLabel } from "./review"
 import schema from "./schema.json"
 import { selectReviewer } from "./t3"
 import { appManifest, exchangeManifestCode, isAllowedAccount, parseWebhook, setupPageHtml, verifySignature } from "./webhook"
@@ -315,7 +315,7 @@ async function processPull(client: GitHub, repo: string, number: number, job?: R
       }
       let result
       try {
-        result = await examine(client, repo, context, reviewer, preview, {
+        const hooks: ExamineHooks = {
           onStart: ensureAcknowledged,
           onAcknowledge: nextContext => acknowledge(client, nextContext),
           onRegisterSteer: preview ? undefined : notify => activeSteers.set(prKey, notify),
@@ -344,7 +344,14 @@ async function processPull(client: GitHub, repo: string, number: number, job?: R
               })
             }
           },
-        })
+        }
+        result = await examine(client, repo, context, reviewer, preview, hooks)
+        if (result.steeredComplete && needsFreshReview(result.review, result.files, context.priorBodies)) {
+          log("Ready to approve after fixes; starting a fresh review", pr.html_url)
+          const { answers } = result.review
+          result = await examine(client, repo, result.context, reviewer, preview, hooks, true)
+          result.review.answers.unshift(...answers)
+        }
       } catch (error) {
         await pendingCheck
         await client.finishCheck(

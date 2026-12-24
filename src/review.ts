@@ -153,9 +153,20 @@ export function pickSecondReviewer(lead: Reviewer, commits: Commit[]): Reviewer 
 
 const multiReview = "**multi-review** with"
 
+function multiReviewHeaders(priorBodies: string[]) {
+  return priorBodies.map(body => body.split("\n", 1)[0]!).filter(header => header.includes(multiReview))
+}
+
 // The fix rounds after a two-model review go to the lead alone.
 export function hasMultiReview(priorBodies: string[]) {
-  return priorBodies.some(body => body.split("\n", 1)[0]!.includes(multiReview))
+  return multiReviewHeaders(priorBodies).length > 0
+}
+
+// Fix rounds mostly check what changed, so a large PR gets one more full review before it is approved. That one is a
+// multi-review too, so it happens once however many rounds follow.
+export function needsFreshReview(review: Review, files: FilePatch[], priorBodies: string[]) {
+  const [first, ...later] = multiReviewHeaders(priorBodies)
+  return reviewEvent(review) === "APPROVE" && isLargePr(files) && !later.length && !!first && /^\*\*\d+ finding/.test(first)
 }
 
 export function classificationInput(pr: Pull, commits: Commit[], messages: Message[]) {
@@ -236,6 +247,11 @@ function diffLines(file: FilePatch) {
   return lines
 }
 
+function reviewEvent(review: Review): "APPROVE" | "REQUEST_CHANGES" | "COMMENT" {
+  if (review.findings.length || review.highLevelFindings?.length) return "REQUEST_CHANGES"
+  return review.approve === false ? "COMMENT" : "APPROVE"
+}
+
 export function payload(
   head: string,
   reviewer: Reviewer,
@@ -248,8 +264,7 @@ export function payload(
 ) {
   const highLevel = review.highLevelFindings ?? []
   const count = highLevel.length + review.findings.length
-  const event: "APPROVE" | "REQUEST_CHANGES" | "COMMENT" =
-    count > 0 ? "REQUEST_CHANGES" : review.approve === false ? "COMMENT" : "APPROVE"
+  const event = reviewEvent(review)
   const label = reviewerLabel(reviewer)
   const parts = [label]
   if (count) parts.unshift(`**${count} finding${count === 1 ? "" : "s"}**`)

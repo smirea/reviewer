@@ -108,7 +108,6 @@ async function threads(): Promise<Thread[]> {
 
 // Reuse the PR's persistent review thread across commits and follow-up comments.
 async function previousThread(title: string, reviewer: Reviewer) {
-  if (title.endsWith(" · preview")) return
   return (await threads()).find(t =>
     t.title === title &&
     t.providerInstanceId === reviewer.provider &&
@@ -184,7 +183,13 @@ export async function runReview(
   worktree: string,
   shotsDir: string,
   headSha: string,
-  { lastReviewedSha, prepared, second }: { lastReviewedSha?: string, prepared: boolean, second?: Reviewer },
+  { lastReviewedSha, prepared, second, newThread, discussionPath }: {
+    lastReviewedSha?: string
+    prepared: boolean
+    second?: Reviewer
+    newThread: boolean
+    discussionPath?: string
+  },
   onThread?: (threadId: string) => void,
 ): Promise<{ review: Review, threadId?: string }> {
   await ensureProject()
@@ -237,9 +242,13 @@ If this thread already holds a second reviewer's result from a review that newer
 another: check that result against the current commit instead.
 Set foundBy on every finding, and secondReviewed to true. If it fails, submit your own review with
 secondReviewed false.` : ""}
+${discussionPath ? `Earlier rounds already reviewed this PR and it is about to be approved. This is one last full review with fresh eyes.
+Don't look up the earlier reviews or comments until both reviews are done. Then read them at ${JSON.stringify(discussionPath)}.
+Drop a finding only if the discussion settled it for a reason that holds. Keep one that was called fixed but isn't.
+Questions there are already answered.` : ""}
 Return the review via the structured output tool.`
   if (secondBrief) await writeFile(secondBriefPath, secondBrief)
-  const prior = await previousThread(title, reviewer)
+  const prior = newThread ? undefined : await previousThread(title, reviewer)
   if (prior) onThread?.(prior.threadId)
   // The brief goes through stdin: on the command line, a reviewer cleaning up with `pkill -f <checkout>` would match
   // the path in it and kill this CLI, losing the finished review.

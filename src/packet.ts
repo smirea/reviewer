@@ -12,15 +12,10 @@ function formatMessage(m: Message) {
   return `### @${m.user?.login ?? "unknown"}${location}\n${m.body!.trim()}`
 }
 
-function formatPacket(context: Context, files: FilePatch[]) {
-  const { pr, messages, lastReview, newCommentIds } = context
+function formatDiscussion({ messages, lastReview, newCommentIds }: Context) {
   const earlier = lastReview ? messages.filter(m => !newCommentIds.has(m.id)) : []
   const fresh = lastReview ? messages.filter(m => newCommentIds.has(m.id)) : messages
-  const sections = [
-    `# ${pr.title}`,
-    `${pr.html_url} at ${pr.head.sha}`,
-    pr.body?.trim() || "(no description)",
-  ]
+  const sections: string[] = []
   if (earlier.length) {
     sections.push("## Earlier discussion (already reviewed)\n\n" + earlier.map(formatMessage).join("\n\n"))
   }
@@ -28,13 +23,21 @@ function formatPacket(context: Context, files: FilePatch[]) {
     const heading = lastReview ? "## New comments" : "## Discussion"
     sections.push(heading + "\n\n" + fresh.map(formatMessage).join("\n\n"))
   }
+  return sections
+}
+
+function formatPacket(context: Context, files: FilePatch[], discussion: string[]) {
+  const { pr } = context
   const diffNote = files.length < pr.changed_files
     ? ` (showing ${files.length} of ${pr.changed_files} files; inspect remaining files in the checkout)`
     : ` (${files.length} files)`
-  sections.push(
+  return [
+    `# ${pr.title}`,
+    `${pr.html_url} at ${pr.head.sha}`,
+    pr.body?.trim() || "(no description)",
+    ...discussion,
     `## Diff${diffNote}\n\n` + files.map(f => `${f.status} ${f.filename}\n${f.patch ?? "(patch omitted by GitHub; inspect in checkout)"}`).join("\n\n"),
-  )
-  return sections.join("\n\n")
+  ].join("\n\n")
 }
 
 // T3's preview tools save here, so reviewers can return those paths without copying each file.
@@ -99,22 +102,32 @@ export async function examine(
   reviewer: Reviewer,
   preview: boolean,
   hooks: ExamineHooks,
+  // A full review by two models in a new thread, which sees the earlier discussion only once both are done.
+  fresh = false,
 ) {
   await hooks.onStart()
   let latestContext = context
   let latestFiles = await client.pages<FilePatch>(context.path + "/files")
-  const second = isLargePr(latestFiles) && !hasMultiReview(context.priorBodies)
+  const second = (fresh || isLargePr(latestFiles) && !hasMultiReview(context.priorBodies))
     ? pickSecondReviewer(reviewer, await client.commits(repo, context.pr.number))
     : undefined
 
   const id = crypto.randomUUID()
   const input = join(import.meta.dir, `../.cache/review-${id}.md`)
+  const discussionPath = input.replace(/\.md$/, "-discussion.md")
   const shotsDir = join(import.meta.dir, `../.cache/shots-${id}`)
-  const title = `${repo} #${context.pr.number} · ${reviewerLabel(reviewer)}${preview ? " · preview" : ""}`
+  const title = `${repo} #${context.pr.number} · ${reviewerLabel(reviewer)}${fresh ? " · fresh review" : ""}${preview ? " · preview" : ""}`
+  const writePacket = async (context: Context, files: FilePatch[]) => {
+    const discussion = formatDiscussion(context)
+    if (fresh) await writeFile(discussionPath, discussion.join("\n\n"))
+    await writeFile(input, formatPacket(context, files, fresh
+      ? ["(This PR was discussed and reviewed before. That is left out on purpose, so you judge it with fresh eyes.)"]
+      : discussion))
+  }
 
   try {
     await Promise.all([
-      writeFile(input, formatPacket(latestContext, latestFiles)),
+      writePacket(latestContext, latestFiles),
       mkdir(shotsDir, { recursive: true, mode: 0o700 }),
     ])
     const tree = await checkout(repo, latestContext.pr, await client.getToken())
@@ -145,7 +158,7 @@ export async function examine(
           nextFiles = await client.pages<FilePatch>(nextContext.path + "/files")
           await tree.update(nextContext.pr.head.sha, await client.getToken())
         }
-        await writeFile(input, formatPacket(nextContext, nextFiles))
+        await writePacket(nextContext, nextFiles)
         const text = steerMessage(
           { sha: latestContext.pr.head.sha, human: latestContext.human },
           { sha: nextContext.pr.head.sha, human: nextContext.human },
@@ -184,7 +197,13 @@ export async function examine(
         tree.path,
         shotsDir,
         latestContext.pr.head.sha,
-        { lastReviewedSha: latestContext.lastReviewedSha, prepared: tree.prepared, second },
+        {
+          lastReviewedSha: fresh ? undefined : latestContext.lastReviewedSha,
+          prepared: tree.prepared,
+          second,
+          newThread: fresh || preview,
+          discussionPath: fresh ? discussionPath : undefined,
+        },
         discoveredId => {
           threadId = discoveredId
           if (pendingNotify && running) {
@@ -216,6 +235,7 @@ export async function examine(
   } finally {
     await Promise.all([
       rm(input, { force: true }),
+      rm(discussionPath, { force: true }),
       rm(input.replace(/\.md$/, "-second.md"), { force: true }),
       rm(shotsDir, { recursive: true, force: true }),
     ])
