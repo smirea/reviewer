@@ -8,6 +8,7 @@ import env from "./env"
 import { createApp, HttpError, login, readAppConfig, type AppConfig, type Context, type GitHub, type GitHubApp } from "./github"
 import { examine } from "./packet"
 import { classificationInput, checkOutcome, digest, inferPriorReviewers, payload, reviewerFromTags, reviewerLabel } from "./review"
+import schema from "./schema.json"
 import { selectReviewer } from "./t3"
 import { appManifest, exchangeManifestCode, isAllowedAccount, parseWebhook, setupPageHtml, verifySignature } from "./webhook"
 
@@ -26,6 +27,11 @@ if (
   [selector, ...configuredReviewers].some(r => !r.provider.trim() || !r.model.trim())
 ) {
   throw new Error("Set prompt, selectorPrompt, selector, defaultReviewer, and reviewers in reviewers.ts")
+}
+const unexplained = schema.properties.verdicts.required
+  .filter(point => !prompt.includes(`- ${point}:`) && !prompt.includes(`verdicts.${point}`))
+if (unexplained.length) {
+  throw new Error(`src/schema.json requires verdicts the prompt in reviewers.ts never explains: ${unexplained.join(", ")}`)
 }
 if ((command === "serve" || command === "preview") && !Bun.which("t3")) {
   throw new Error("Missing t3 on PATH")

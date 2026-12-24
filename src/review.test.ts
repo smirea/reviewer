@@ -11,6 +11,8 @@ const message: Message = {
   node_id: "mention", id: 1, user: { login: "me", type: "User" }, author_association: "COLLABORATOR", body: "@smirea-ai please review",
 }
 
+const verdicts = { scope: "Only what was asked." }
+
 test("Only owners, members and collaborators can enroll a PR by opening it or mentioning either account or the app", () => {
   for (const role of ["OWNER", "MEMBER", "COLLABORATOR"]) {
     expect(discussion({ ...pr, author_association: role }, [], [], [], "smirea-reviewer").eligible).toBe(true)
@@ -49,6 +51,7 @@ test("GitHub receives inline comments for changed and context lines on the valid
   const files = [{ filename: "a", status: "modified", patch: "@@ -2,3 +2,2 @@\n context\n-deleted\n-old\n+new\n@@ -30 +29 @@\n-old\n+new" }]
   const finding = { path: "a", line: 4, side: "LEFT", priority: "P1", body: "bug" } as const
   const review = payload("abc", { provider: "test", model: "model" }, "key", {
+    verdicts,
     answers: [],
     findings: [
       finding,
@@ -88,14 +91,14 @@ test("Answers are published only when there is new discussion since the last rev
   const quiet = discussion(pr, [old], [receipt], [], "smirea-reviewer")
   expect(quiet.hasNewDiscussion).toBe(false)
   const quietPayload = payload("abc", { provider: "test", model: "model" }, "key", {
-    answers: ["stale answer"], findings: [],
+    verdicts, answers: ["stale answer"], findings: [],
   }, [], quiet.hasNewDiscussion)
   expect(quietPayload.body).not.toContain("stale answer")
 
   const replied = discussion(pr, [old, fresh], [receipt], [], "smirea-reviewer")
   expect(replied.hasNewDiscussion).toBe(true)
   const repliedPayload = payload("abc", { provider: "test", model: "model" }, "key", {
-    answers: ["direct answer", "   "], findings: [],
+    verdicts, answers: ["direct answer", "   "], findings: [],
   }, [], replied.hasNewDiscussion)
   expect(repliedPayload.body).toContain("direct answer")
 })
@@ -111,15 +114,15 @@ test("Prior GitHub review headers recover the locked reviewer model without re-s
   expect(inferPriorReviewers([], candidates)).toBeUndefined()
 })
 
-test("Clean reviews approve, findings request changes, and non-approving answers comment", () => {
+test("Clean reviews approve with the verdict on every point, findings request changes, and non-approving answers comment", () => {
   const approved = payload("abc", { provider: "test", model: "model" }, "key", {
-    approve: true, answers: [], highLevelFindings: [], findings: [],
+    verdicts, approve: true, answers: [], highLevelFindings: [], findings: [],
   }, [])
   expect(approved.event).toBe("APPROVE")
-  expect(approved.body).toStartWith("model\n\n<!-- reviewer:key -->")
+  expect(approved.body).toBe("model\n\n- **Scope:** Only what was asked.\n\n<!-- reviewer:key -->")
 
   const comment = payload("abc", { provider: "test", model: "model" }, "key", {
-    approve: false, answers: ["Clarified."], highLevelFindings: [], findings: [],
+    verdicts, approve: false, answers: ["Clarified."], highLevelFindings: [], findings: [],
   }, [])
   expect(comment.event).toBe("COMMENT")
   expect(comment.body).toContain("Clarified.")
@@ -129,6 +132,7 @@ test("Clean reviews approve, findings request changes, and non-approving answers
     { provider: "test", model: "model" },
     "key",
     {
+      verdicts,
       approve: true,
       answers: [],
       highLevelFindings: [{ priority: "P1", body: "Reuse existing sync client instead of adding a parallel one." }],
@@ -208,7 +212,7 @@ test("The second reviewer comes from a family that neither leads the review nor 
 
 test("A review counts as a multi-review, and keeps its lead, only when the second reviewer's findings arrived", () => {
   const review = {
-    answers: [], highLevelFindings: [],
+    verdicts, answers: [], highLevelFindings: [],
     findings: [{ path: "a", line: 1, side: "RIGHT", priority: "P1", body: "bug", foundBy: "second" }] as const,
   }
   const body = (secondReviewed: boolean, findings = [...review.findings]) =>

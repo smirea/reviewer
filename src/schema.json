@@ -1,8 +1,23 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["approve", "answers", "highLevelFindings", "findings", "screenshots"],
+  "required": ["verdicts", "approve", "answers", "highLevelFindings", "findings", "screenshots"],
   "properties": {
+    "verdicts": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "One plain sentence per point: what you checked in this PR and whether it holds.",
+      "required": ["scope", "simplicity", "reuse", "cause", "completeness", "cleanup", "visuals"],
+      "properties": {
+        "scope": { "type": "string", "minLength": 1 },
+        "simplicity": { "type": "string", "minLength": 1 },
+        "reuse": { "type": "string", "minLength": 1 },
+        "cause": { "type": "string", "minLength": 1 },
+        "completeness": { "type": "string", "minLength": 1 },
+        "cleanup": { "type": "string", "minLength": 1 },
+        "visuals": { "type": "string", "minLength": 1 }
+      }
+    },
     "secondReviewed": {
       "type": "boolean",
       "description": "Only with a second reviewer: true if its review came back and you compared it with yours."

@@ -74,6 +74,8 @@ export interface UploadedScreenshot {
 }
 
 export interface Review {
+  // Keyed by the points in the review prompt; schema.json requires every one.
+  verdicts: Record<string, string>
   approve?: boolean
   answers: string[]
   highLevelFindings?: HighLevelFinding[]
@@ -262,6 +264,11 @@ export function payload(
     return `\n\n_Multi-review: found by ${names[foundBy]}_`
   }
   const summary = [header]
+  if (event === "APPROVE") {
+    summary.push(Object.entries(review.verdicts)
+      .map(([point, verdict]) => `- **${point[0]!.toUpperCase()}${point.slice(1)}:** ${verdict.trim()}`)
+      .join("\n"))
+  }
   for (const { priority, body, foundBy } of highLevel) {
     const text = body.trim()
     if (text) summary.push(`**[${priority}]** ${text}${credit(foundBy)}`)

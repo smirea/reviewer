@@ -119,12 +119,24 @@ async function previousThread(title: string, reviewer: Reviewer) {
 
 const ACTIVE_RUN_STATUSES = new Set(["preparing", "starting", "running", "waiting"])
 
-export async function steerThread(threadId: string, text: string): Promise<string | undefined> {
+async function findActiveRun(threadId: string) {
   const projection = await rpc<{ runs?: { id: string, status: string }[] }>(
     "orchestration.getThreadProjection",
     { threadId },
   )
-  const activeRun = projection.runs?.findLast(r => ACTIVE_RUN_STATUSES.has(r.status))
+  return projection.runs?.findLast(r => ACTIVE_RUN_STATUSES.has(r.status))
+}
+
+export async function interruptThread(threadId: string) {
+  const activeRun = await findActiveRun(threadId)
+  if (!activeRun) return
+  await rpc("orchestration.dispatchCommand", {
+    type: "run.interrupt", commandId: crypto.randomUUID(), threadId, runId: activeRun.id,
+  })
+}
+
+export async function steerThread(threadId: string, text: string): Promise<string | undefined> {
+  const activeRun = await findActiveRun(threadId)
   if (!activeRun) return undefined
   const messageId = crypto.randomUUID()
   await rpc("orchestration.dispatchCommand", {
@@ -184,6 +196,8 @@ export async function runReview(
     ? `\nDependencies and local env files are being installed there and are ready within seconds; don't run setup yourself.`
     : ""
   const secondBriefPath = input.replace(/\.md$/, "-second.md")
+  // A file, because a message without a tool call ends a Gemini turn before the review is submitted.
+  const verdictsFile = (name: string) => `Your verdicts file is ${JSON.stringify(join(shotsDir, name))}.`
   // Both reviewers start from the same words, so they differ only in the model.
   const shared = `Review this GitHub pull request at commit ${headSha}. Read the review packet at ${JSON.stringify(input)}
 for the PR description, discussion and diff.${since}
@@ -197,10 +211,12 @@ Never expose secrets or local paths.
 ${prompt}`
   const secondBrief = second && `${shared}
 You are the second reviewer of a large PR. Another model is reviewing it at the same time and leads. Do your
-own full review, except that the lead launches the app: skip step 4 and don't start servers or change files.
-Work alone, without delegating. Reply with your findings (path, line, side, priority, body, and how you confirmed
-each) and high-level findings, or say plainly that you found none.`
+own full review, except that the lead launches the app: skip step 4 and don't start servers or change files in the
+checkout. ${verdictsFile("second-verdicts.md")}
+Work alone, without delegating. Reply with your step 2 verdicts, your findings (path, line, side, priority, body, and
+how you confirmed each) and high-level findings, or say plainly that you found none.`
   const brief = `${shared}
+${verdictsFile("verdicts.md")}
 If a follow-up update steers you mid-turn with new commits or human comments, incorporate them and
 base your final structured output on the latest commit and updated review packet.
 If the PR has a significant UI change that warrants visual testing, inspect every screenshot image
@@ -215,8 +231,8 @@ target ${JSON.stringify({ providerInstanceId: second.provider, model: second.mod
 task: "Read ${secondBriefPath} and follow it."
 Do your own full review while it runs, without waiting for it or guessing its findings. Then wait for its result;
 if it is still working, end your turn and its completion wakes you. Don't submit before it finishes or fails.
-Compare the two reviews: confirm in the code each finding only one of you has, drop what doesn't hold, and merge
-duplicates. If you two disagree on something that matters, ask it with t3_thread_send before you decide.
+Compare the two reviews: settle any verdict you disagree on, confirm in the code each finding only one of you has,
+drop what doesn't hold, and merge duplicates. If you two disagree on something that matters, ask it with t3_thread_send before you decide.
 If this thread already holds a second reviewer's result from a review that newer commits overtook, don't start
 another: check that result against the current commit instead.
 Set foundBy on every finding, and secondReviewed to true. If it fails, submit your own review with
@@ -260,7 +276,11 @@ Return the review via the structured output tool.`
     }
   }
   const [code, stdout, stderr] = await Promise.all([child.exited, outputText, errorText])
-  if (!stdout) throw new Error(stderr || "T3 ended without a response")
+  if (!stdout) {
+    // The timeout only kills the CLI. Left alone, the turn keeps working in a checkout we are about to remove.
+    if (grouped) await interruptThread(grouped).catch(reason => console.error("T3 interrupt", reason))
+    throw new Error(stderr || "T3 ended without a response")
+  }
   const { threadId, runId, output, error } = JSON.parse(stdout)
   if (threadId && threadId !== grouped) await groupThread(threadId)
   if (threadId && runId) {
