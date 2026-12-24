@@ -1,0 +1,80 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "proceed",
+    "gutCheck",
+    "skeptical",
+    "verdicts",
+    "highLevelFindings",
+    "notesForStage2",
+    "answers",
+    "leadThreadId"
+  ],
+  "properties": {
+    "proceed": {
+      "type": "boolean",
+      "description": "true to proceed to Stage 2; false only when P0/P1 highLevelFindings require changing the approach before Stage 2."
+    },
+    "escalate": {
+      "type": "boolean",
+      "description": "Set true on Round 2 only if a P0/P1 architectural disagreement remains unresolved and needs the owner's decision."
+    },
+    "gutCheck": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Initial blind reaction from intent and diffstat before reading code, and whether reading the code confirmed or overturned it."
+    },
+    "skeptical": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["whyHere", "existingSolutions", "realAskVsBuilt"],
+      "properties": {
+        "whyHere": { "type": "string", "minLength": 1 },
+        "existingSolutions": { "type": "string", "minLength": 1 },
+        "realAskVsBuilt": { "type": "string", "minLength": 1 }
+      }
+    },
+    "verdicts": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "One plain sentence per point: what you verified in this PR and whether it holds.",
+      "required": ["scope", "simplicity", "reuse", "cause", "completeness", "cleanup"],
+      "properties": {
+        "scope": { "type": "string", "minLength": 1 },
+        "simplicity": { "type": "string", "minLength": 1 },
+        "reuse": { "type": "string", "minLength": 1 },
+        "cause": { "type": "string", "minLength": 1 },
+        "completeness": { "type": "string", "minLength": 1 },
+        "cleanup": { "type": "string", "minLength": 1 }
+      }
+    },
+    "secondReviewed": {
+      "type": "boolean",
+      "description": "Only with a second reviewer: true if its review came back and the lead reconciled it."
+    },
+    "leadThreadId": { "type": "string", "minLength": 1 },
+    "secondThreadId": { "type": "string" },
+    "highLevelFindings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["priority", "body"],
+        "properties": {
+          "priority": { "type": "string", "enum": ["P0", "P1", "P2"] },
+          "foundBy": { "type": "string", "enum": ["lead", "second", "both"], "description": "Only with a second reviewer." },
+          "body": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "notesForStage2": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "answers": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    }
+  }
+}

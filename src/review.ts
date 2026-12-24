@@ -34,7 +34,10 @@ export interface FilePatch {
   filename: string
   patch?: string
   status: string
+  additions?: number
+  deletions?: number
   changes?: number
+  previous_filename?: string
 }
 
 export interface Commit {
@@ -73,6 +76,24 @@ export interface UploadedScreenshot {
   caption: string
 }
 
+export interface Stage1Review {
+  proceed: boolean
+  escalate?: boolean
+  gutCheck: string
+  skeptical: {
+    whyHere: string
+    existingSolutions: string
+    realAskVsBuilt: string
+  }
+  verdicts: Record<string, string>
+  secondReviewed?: boolean
+  leadThreadId: string
+  secondThreadId?: string
+  highLevelFindings: HighLevelFinding[]
+  notesForStage2: string[]
+  answers: string[]
+}
+
 export interface Review {
   // Keyed by the points in the review prompt; schema.json requires every one.
   verdicts: Record<string, string>
@@ -82,10 +103,13 @@ export interface Review {
   findings: Finding[]
   screenshots?: Screenshot[]
   secondReviewed?: boolean
+  leadThreadId?: string
+  secondThreadId?: string
 }
 
+export const maxStage1Rounds = 2
 export const trusted = (role: string) => ["OWNER", "MEMBER", "COLLABORATOR"].includes(role)
-const receipt = /<!-- reviewer:([a-f0-9]{64}) -->/
+const receipt = /<!-- reviewer:(?:(stage1):)?([a-f0-9]{64}) -->/
 const effortKeys = new Set(["thought_level", "effort", "reasoningEffort", "reasoning_effort"])
 
 function mentionPattern(appSlug?: string) {
@@ -132,7 +156,7 @@ function authorFamilies(commits: Commit[]) {
 
 // When every commit agrees on the author there is nothing left for the selector model to decide.
 export function reviewerFromTags(commits: Commit[]): ReviewerId | undefined {
-  const picks = new Set([...authorFamilies(commits)].map(family => family && (family === "gemini" ? "opus" : "neon")))
+  const picks = new Set([...authorFamilies(commits)].map(family => family && (family === "gpt" ? "opus" : "astra")))
   const [pick] = picks
   return picks.size === 1 && pick ? pick : undefined
 }
@@ -162,10 +186,43 @@ export function hasMultiReview(priorBodies: string[]) {
   return multiReviewHeaders(priorBodies).length > 0
 }
 
+export function needsStage1(stage1Rounds: number, hasStage2Review: boolean) {
+  return !hasStage2Review && stage1Rounds < maxStage1Rounds
+}
+
+export function formatDiffStat(files: FilePatch[], totalFiles = files.length) {
+  let additions = 0
+  let deletions = 0
+  let added = 0
+  let modified = 0
+  let deleted = 0
+  let renamed = 0
+  for (const f of files) {
+    additions += f.additions ?? 0
+    deletions += f.deletions ?? 0
+    if (f.status === "added") added++
+    else if (f.status === "removed" || f.status === "deleted") deleted++
+    else if (f.status === "renamed") renamed++
+    else modified++
+  }
+  const counts = [`${added} added`, `${modified} modified`, `${deleted} deleted`]
+  if (renamed) counts.push(`${renamed} renamed`)
+  const shown = files.length < totalFiles ? ` (showing ${files.length} of ${totalFiles} files)` : ""
+  const summary = `${totalFiles} file${totalFiles === 1 ? "" : "s"} changed (+${additions} / -${deletions}) — ${counts.join(", ")}${shown}`
+  const rows = files.map(f => {
+    const name = f.previous_filename ? `${f.previous_filename} -> ${f.filename}` : f.filename
+    const delta = f.additions !== undefined || f.deletions !== undefined
+      ? `+${f.additions ?? 0} / -${f.deletions ?? 0}`
+      : `${f.changes ?? 0} changes`
+    return `- ${f.status} ${name} (${delta})`
+  })
+  return [summary, ...rows].join("\n")
+}
+
 // Fix rounds mostly check what changed, so a large PR gets one more full review before it is approved. That one is a
 // multi-review too, so it happens once however many rounds follow.
-export function needsFreshReview(review: Review, files: FilePatch[], priorBodies: string[]) {
-  const [first, ...later] = multiReviewHeaders(priorBodies)
+export function needsFreshReview(review: Review, files: FilePatch[], stage2Bodies: string[]) {
+  const [first, ...later] = multiReviewHeaders(stage2Bodies)
   return reviewEvent(review) === "APPROVE" && isLargePr(files) && !later.length && !!first && /^\*\*\d+ finding/.test(first)
 }
 
@@ -207,6 +264,8 @@ export function discussion(pr: Pull, comments: Message[], reviews: Message[], in
   const latest = ours.toSorted((a, b) => timestamp(a).localeCompare(timestamp(b))).at(-1)
   const lastReview = latest && timestamp(latest)
   const newCommentIds = new Set(human.filter(m => !lastReview || timestamp(m) > lastReview).map(m => m.id))
+  const stage1Reviews = ours.filter(r => r.body!.match(receipt)?.[1] === "stage1")
+  const stage2Reviews = ours.filter(r => r.body!.match(receipt)?.[1] !== "stage1")
   return {
     eligible: pr.state === "open" && !pr.draft && enrolled,
     messages,
@@ -215,6 +274,8 @@ export function discussion(pr: Pull, comments: Message[], reviews: Message[], in
     lastReviewedSha: latest?.commit_id,
     newCommentIds,
     hasNewDiscussion: !lastReview || newCommentIds.size > 0,
+    stage1Rounds: stage1Reviews.length,
+    hasStage2Review: stage2Reviews.length > 0,
     // On first discovery acknowledge the invitation and fresh comments, not older history.
     acknowledgements(started: string) {
       return human.filter(m =>
@@ -222,8 +283,9 @@ export function discussion(pr: Pull, comments: Message[], reviews: Message[], in
       ).map(m => m.node_id)
     },
     event: digest([pr.html_url, pr.head.sha, human.map(m => [m.id, m.body, m.updated_at])]),
-    receipts: new Set(ours.map(r => r.body!.match(receipt)![1])),
+    receipts: new Set(ours.map(r => r.body!.match(receipt)![2]!)),
     priorBodies: ours.map(r => r.body ?? ""),
+    stage2Bodies: stage2Reviews.map(r => r.body ?? ""),
   }
 }
 
@@ -252,6 +314,72 @@ function reviewEvent(review: Review): "APPROVE" | "REQUEST_CHANGES" | "COMMENT" 
   return review.approve === false ? "COMMENT" : "APPROVE"
 }
 
+function multiReviewHeaderParts(label: string, reviewer: Reviewer, second?: Reviewer, secondReviewed?: boolean) {
+  const parts = [label]
+  // Only claim a second opinion that arrived.
+  const compared = second && secondReviewed ? second : undefined
+  if (compared) parts.push(`${multiReview} ${reviewerLabel(compared)}`)
+  else if (second) parts.push(`second reviewer (${reviewerLabel(second)}) unavailable`)
+  const credit = (foundBy?: FoundBy) => {
+    if (!compared || !foundBy) return ""
+    const names = { lead: reviewer.model, second: compared.model, both: `both ${reviewer.model} and ${compared.model}` }
+    return `\n\n_Multi-review: found by ${names[foundBy]}_`
+  }
+  return { parts, credit }
+}
+
+// Stage 1 never approves and never posts inline comments.
+export function stage1Payload(
+  head: string,
+  reviewer: Reviewer,
+  key: string,
+  stage1: Stage1Review,
+  round: number,
+  allowAnswers = true,
+  second?: Reviewer,
+) {
+  const highLevel = stage1.highLevelFindings ?? []
+  const count = highLevel.length
+  const event: "REQUEST_CHANGES" | "COMMENT" = count ? "REQUEST_CHANGES" : "COMMENT"
+  const { parts, credit } = multiReviewHeaderParts(reviewerLabel(reviewer), reviewer, second, stage1.secondReviewed)
+  const roundNote = round > 1 ? ` (round ${round} of ${maxStage1Rounds})` : ""
+  const badge = count
+    ? `**Stage 1${roundNote} · ${count} approach finding${count === 1 ? "" : "s"}**`
+    : `**Stage 1${roundNote} · Approach clear (proceed to Stage 2)**`
+  parts.unshift(badge)
+  const summary = [parts.join(" · ")]
+  if (stage1.escalate && round >= maxStage1Rounds) {
+    summary.push(
+      `> **Needs owner input (@smirea):** Stage 1 reached its ${maxStage1Rounds}-round limit without resolving the approach disagreement below. Reply with your call to unblock Stage 2.`,
+    )
+  }
+  for (const { priority, body, foundBy } of highLevel) {
+    const text = body.trim()
+    if (text) summary.push(`**[${priority}]** ${text}${credit(foundBy)}`)
+  }
+  if (allowAnswers) {
+    for (const answer of stage1.answers) {
+      const text = answer.trim()
+      if (text) summary.push(text)
+    }
+  }
+  const detailLines = [
+    `**Gut check:** ${stage1.gutCheck.trim()}`,
+    `**Why here / why now:** ${stage1.skeptical.whyHere.trim()}`,
+    `**Existing / simpler solutions:** ${stage1.skeptical.existingSolutions.trim()}`,
+    `**Real ask vs. what was built:** ${stage1.skeptical.realAskVsBuilt.trim()}`,
+    Object.entries(stage1.verdicts)
+      .map(([point, verdict]) => `- **${point[0]!.toUpperCase()}${point.slice(1)}:** ${verdict.trim()}`)
+      .join("\n"),
+  ]
+  if (stage1.notesForStage2.length) {
+    detailLines.push(`**Notes for Stage 2:**\n${stage1.notesForStage2.map(n => `- ${n.trim()}`).join("\n")}`)
+  }
+  summary.push(`<details>\n<summary>Stage 1 approach check</summary>\n\n${detailLines.join("\n\n")}\n</details>`)
+  summary.push(`<!-- reviewer:stage1:${key} -->`)
+  return { event, commit_id: head, body: summary.join("\n\n"), comments: [] as { path: string, line: number, side: "LEFT" | "RIGHT", body: string }[] }
+}
+
 export function payload(
   head: string,
   reviewer: Reviewer,
@@ -265,19 +393,9 @@ export function payload(
   const highLevel = review.highLevelFindings ?? []
   const count = highLevel.length + review.findings.length
   const event = reviewEvent(review)
-  const label = reviewerLabel(reviewer)
-  const parts = [label]
+  const { parts, credit } = multiReviewHeaderParts(reviewerLabel(reviewer), reviewer, second, review.secondReviewed)
   if (count) parts.unshift(`**${count} finding${count === 1 ? "" : "s"}**`)
-  // Only claim a second opinion that arrived.
-  const compared = second && review.secondReviewed ? second : undefined
-  if (compared) parts.push(`${multiReview} ${reviewerLabel(compared)}`)
-  else if (second) parts.push(`second reviewer (${reviewerLabel(second)}) unavailable`)
   const header = parts.join(" · ")
-  const credit = (foundBy?: FoundBy) => {
-    if (!compared || !foundBy) return ""
-    const names = { lead: reviewer.model, second: compared.model, both: `both ${reviewer.model} and ${compared.model}` }
-    return `\n\n_Multi-review: found by ${names[foundBy]}_`
-  }
   const summary = [header]
   if (event === "APPROVE") {
     summary.push(Object.entries(review.verdicts)
@@ -312,6 +430,24 @@ export function payload(
   }
   summary.push(`<!-- reviewer:${key} -->`)
   return { event, commit_id: head, body: summary.join("\n\n"), comments }
+}
+
+export function stage1CheckOutcome(findingCount: number, reviewer: Reviewer, round: number, escalated?: boolean) {
+  const label = reviewerLabel(reviewer)
+  const roundNote = round > 1 ? ` (round ${round}/${maxStage1Rounds})` : ""
+  if (escalated && round >= maxStage1Rounds) {
+    return {
+      conclusion: "action_required" as const,
+      title: `Stage 1 escalated${roundNote} · ${label}`,
+      summary: "Stage 1 reached its 2-round limit with an unresolved approach disagreement. Owner input requested.",
+    }
+  }
+  const countText = `${findingCount} approach finding${findingCount === 1 ? "" : "s"}`
+  return {
+    conclusion: "action_required" as const,
+    title: `Stage 1${roundNote} · ${countText} · ${label}`,
+    summary: `Stage 1 requested approach changes (${countText}) before running Stage 2 detailed review.`,
+  }
 }
 
 export function checkOutcome(

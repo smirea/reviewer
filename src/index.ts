@@ -3,35 +3,53 @@ import { timingSafeEqual } from "node:crypto"
 import { existsSync, mkdirSync, statSync } from "node:fs"
 import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
-import { defaultReviewer, prompt, reviewers, selector, selectorPrompt, type Reviewer, type ReviewerId } from "../reviewers"
+import { defaultReviewer, reviewers, selector, selectorPrompt, stage1Prompt, stage2Prompt, type Reviewer, type ReviewerId } from "../reviewers"
 import env from "./env"
 import { createApp, HttpError, login, readAppConfig, type AppConfig, type Context, type GitHub, type GitHubApp } from "./github"
-import { examine, type ExamineHooks } from "./packet"
-import { classificationInput, checkOutcome, digest, inferPriorReviewers, needsFreshReview, payload, reviewerFromTags, reviewerLabel } from "./review"
+import { examine, type ExamineHooks, type PrThreads } from "./packet"
+import {
+  checkOutcome,
+  classificationInput,
+  digest,
+  inferPriorReviewers,
+  needsFreshReview,
+  payload,
+  reviewerFromTags,
+  reviewerLabel,
+  stage1CheckOutcome,
+  stage1Payload,
+} from "./review"
 import schema from "./schema.json"
+import stage1Schema from "./stage1-schema.json"
 import { selectReviewer } from "./t3"
 import { appManifest, exchangeManifestCode, isAllowedAccount, parseWebhook, setupPageHtml, verifySignature } from "./webhook"
 
 const MAX_CONCURRENT = 4
 const SYNC_INTERVAL_MS = 15 * 60_000
-const [command, url] = Bun.argv.slice(2)
+const [command, ...restArgs] = Bun.argv.slice(2)
+const stage1Only = command === "preview" && restArgs.includes("--stage1")
+const url = command === "preview" ? restArgs.find(arg => !arg.startsWith("--")) : restArgs[0]
 if (!["scan", "preview", "serve", "setup"].includes(command) || (command === "preview") !== !!url) {
-  throw new Error("Usage: bun src/index.ts serve | scan | preview <PR URL> | setup")
+  throw new Error("Usage: bun src/index.ts serve | scan | preview [--stage1] <PR URL> | setup")
 }
 const configuredReviewers = Object.values(reviewers)
 if (
-  !prompt.trim() ||
+  !stage1Prompt.trim() ||
+  !stage2Prompt.trim() ||
   !selectorPrompt.trim() ||
   !configuredReviewers.length ||
   !(defaultReviewer in reviewers) ||
   [selector, ...configuredReviewers].some(r => !r.provider.trim() || !r.model.trim())
 ) {
-  throw new Error("Set prompt, selectorPrompt, selector, defaultReviewer, and reviewers in reviewers.ts")
+  throw new Error("Set stage1Prompt, stage2Prompt, selectorPrompt, selector, defaultReviewer, and reviewers in reviewers.ts")
 }
-const unexplained = schema.properties.verdicts.required
-  .filter(point => !prompt.includes(`- ${point}:`) && !prompt.includes(`verdicts.${point}`))
-if (unexplained.length) {
-  throw new Error(`src/schema.json requires verdicts the prompt in reviewers.ts never explains: ${unexplained.join(", ")}`)
+const unexplainedStage1 = stage1Schema.properties.verdicts.required
+  .filter(point => !stage1Prompt.includes(`- ${point}:`) && !stage1Prompt.includes(`verdicts.${point}`))
+const unexplainedStage2 = schema.properties.verdicts.required
+  .filter(point => !stage1Prompt.includes(`- ${point}:`) && !stage2Prompt.includes(`- ${point}:`) && !stage2Prompt.includes(`verdicts.${point}`))
+if (unexplainedStage1.length || unexplainedStage2.length) {
+  const missing = [...new Set([...unexplainedStage1, ...unexplainedStage2])]
+  throw new Error(`Schemas require verdicts the prompts in reviewers.ts never explain: ${missing.join(", ")}`)
 }
 if ((command === "serve" || command === "preview") && !Bun.which("t3")) {
   throw new Error("Missing t3 on PATH")
@@ -47,6 +65,7 @@ db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
 db.run("CREATE TABLE IF NOT EXISTS scans (pr TEXT PRIMARY KEY, stamp TEXT, until_ms INTEGER)")
 db.run("CREATE TABLE IF NOT EXISTS drafts (key TEXT PRIMARY KEY, body TEXT)")
 db.run("CREATE TABLE IF NOT EXISTS pr_reviewers (pr TEXT PRIMARY KEY, family TEXT NOT NULL, reason TEXT NOT NULL, reviewers TEXT NOT NULL, decided_at TEXT NOT NULL)")
+db.run("CREATE TABLE IF NOT EXISTS pr_threads (pr TEXT PRIMARY KEY, picker_thread_id TEXT, stage1_lead_thread_id TEXT, stage1_second_thread_id TEXT, stage2_lead_thread_id TEXT, updated_at TEXT NOT NULL)")
 const recent = db.query("SELECT 1 FROM scans WHERE pr=? AND stamp=? AND until_ms>?")
 const remember = db.query("INSERT OR REPLACE INTO scans VALUES (?, ?, ?)")
 const log = (...values: unknown[]) => console.log(new Date().toISOString(), ...values)
@@ -223,17 +242,48 @@ async function acknowledge(client: GitHub, context: Context) {
   }
 }
 
+function loadPrThreads(prUrl: string): PrThreads {
+  const row = db.query<{
+    picker_thread_id: string | null
+    stage1_lead_thread_id: string | null
+    stage1_second_thread_id: string | null
+    stage2_lead_thread_id: string | null
+  }, [string]>("SELECT picker_thread_id, stage1_lead_thread_id, stage1_second_thread_id, stage2_lead_thread_id FROM pr_threads WHERE pr=?")
+    .get(prUrl)
+  if (!row) return {}
+  return {
+    pickerThreadId: row.picker_thread_id ?? undefined,
+    stage1LeadThreadId: row.stage1_lead_thread_id ?? undefined,
+    stage1SecondThreadId: row.stage1_second_thread_id ?? undefined,
+    stage2LeadThreadId: row.stage2_lead_thread_id ?? undefined,
+  }
+}
+
+function savePrThreads(prUrl: string, threads: PrThreads) {
+  db.run(
+    "INSERT OR REPLACE INTO pr_threads VALUES (?, ?, ?, ?, ?, ?)",
+    [
+      prUrl,
+      threads.pickerThreadId ?? null,
+      threads.stage1LeadThreadId ?? null,
+      threads.stage1SecondThreadId ?? null,
+      threads.stage2LeadThreadId ?? null,
+      new Date().toISOString(),
+    ],
+  )
+}
+
 async function resolveReviewers(
   client: GitHub,
   repo: string,
   number: number,
   context: Context,
   preview: boolean,
-): Promise<Reviewer[]> {
+): Promise<{ chosen: Reviewer[], pickerThreadId?: string }> {
   if (!preview) {
     const saved = db.query<{ reviewers: string }, [string]>("SELECT reviewers FROM pr_reviewers WHERE pr=?")
       .get(context.pr.html_url)
-    if (saved) return JSON.parse(saved.reviewers) as Reviewer[]
+    if (saved) return { chosen: JSON.parse(saved.reviewers) as Reviewer[] }
 
     const prior = inferPriorReviewers(context.priorBodies, configuredReviewers)
     if (prior) {
@@ -241,17 +291,21 @@ async function resolveReviewers(
         "INSERT OR REPLACE INTO pr_reviewers VALUES (?, ?, ?, ?, ?)",
         [context.pr.html_url, "unknown", "recovered from prior review", JSON.stringify(prior), new Date().toISOString()],
       )
-      return prior
+      return { chosen: prior }
     }
   }
 
-  let choice: { reviewer: ReviewerId, reason: string } = { reviewer: defaultReviewer, reason: "default fallback" }
+  let choice: { reviewer: ReviewerId, reason: string, threadId?: string } = {
+    reviewer: defaultReviewer,
+    reason: "default fallback",
+  }
   try {
     const commits = await client.commits(repo, number).catch(() => [])
     const tagged = reviewerFromTags(commits)
+    const pickerTitle = `${repo} #${number}${preview ? " · preview" : ""}`
     choice = tagged
       ? { reviewer: tagged, reason: "every commit is tagged with the same model family" }
-      : await selectReviewer(`${repo} #${number}`, classificationInput(context.pr, commits, context.messages))
+      : await selectReviewer(pickerTitle, classificationInput(context.pr, commits, context.messages), preview)
   } catch (error) {
     console.error(new Date().toISOString(), "Reviewer selection failed, using default:", error)
   }
@@ -267,8 +321,16 @@ async function resolveReviewers(
       "INSERT OR REPLACE INTO pr_reviewers VALUES (?, ?, ?, ?, ?)",
       [context.pr.html_url, choice.reviewer, choice.reason, JSON.stringify(selected), new Date().toISOString()],
     )
+    if (choice.threadId) {
+      savePrThreads(context.pr.html_url, { ...loadPrThreads(context.pr.html_url), pickerThreadId: choice.threadId })
+    }
   }
-  return selected
+  return { chosen: selected, pickerThreadId: choice.threadId }
+}
+
+type SavedDraft = {
+  body: ReturnType<typeof payload> | ReturnType<typeof stage1Payload>
+  outcome: ReturnType<typeof checkOutcome>
 }
 
 async function processPull(client: GitHub, repo: string, number: number, job?: ReviewJob) {
@@ -288,23 +350,29 @@ async function processPull(client: GitHub, repo: string, number: number, job?: R
   }
   // Acknowledge right away if this is a brand-new PR before running the initial source classifier.
   if (!preview && !receipts.size) await ensureAcknowledged()
-  const chosen = await resolveReviewers(client, repo, number, context, preview)
+  const { chosen, pickerThreadId: selectedPickerThreadId } = await resolveReviewers(client, repo, number, context, preview)
   for (const reviewer of chosen) {
     let targetContext = context
     let key = digest([event, reviewer])
     if (!preview && receipts.has(key)) continue
     const label = reviewerLabel(reviewer)
-    const draft = db.query<{ body: string }, [string]>("SELECT body FROM drafts WHERE key=?").get(key)
-    let body: ReturnType<typeof payload>
-    let findingCount = 0
+    const draftRow = db.query<{ body: string }, [string]>("SELECT body FROM drafts WHERE key=?").get(key)
+    let body: SavedDraft["body"]
+    let outcome: SavedDraft["outcome"]
     let checkId: number | undefined
     let checkSha = pr.head.sha
     let pendingCheck: Promise<unknown> = Promise.resolve()
-    if (draft) {
-      body = JSON.parse(draft.body)
-      findingCount = body.comments.length
+    if (draftRow) {
+      const parsed = JSON.parse(draftRow.body) as SavedDraft | ReturnType<typeof payload>
+      if ("outcome" in parsed && "body" in parsed) {
+        body = parsed.body
+        outcome = parsed.outcome
+      } else {
+        body = parsed
+        outcome = checkOutcome(body.event, body.comments.length, reviewer)
+      }
     } else {
-      log("Reviewing", pr.html_url, reviewer.model, pr.head.sha)
+      log("Reviewing", pr.html_url, reviewer.model, pr.head.sha, stage1Only ? "(stage1 preview)" : "")
       if (!preview) {
         checkId = await client.startCheck(
           repo,
@@ -314,9 +382,18 @@ async function processPull(client: GitHub, repo: string, number: number, job?: R
         )
       }
       let result
+      const threads = preview
+        ? (selectedPickerThreadId ? { pickerThreadId: selectedPickerThreadId } : {})
+        : loadPrThreads(pr.html_url)
       try {
         const hooks: ExamineHooks = {
           onStart: ensureAcknowledged,
+          onStage: async (stage, round) => {
+            log(stage === "stage1" ? `Stage 1 (round ${round ?? 1})` : "Stage 2", pr.html_url, reviewer.model)
+          },
+          onThreads: nextThreads => {
+            if (!preview) savePrThreads(pr.html_url, nextThreads)
+          },
           onAcknowledge: nextContext => acknowledge(client, nextContext),
           onRegisterSteer: preview ? undefined : notify => activeSteers.set(prKey, notify),
           onSteered: (nextContext, kind) => {
@@ -345,12 +422,22 @@ async function processPull(client: GitHub, repo: string, number: number, job?: R
             }
           },
         }
-        result = await examine(client, repo, context, reviewer, preview, hooks)
-        if (result.steeredComplete && needsFreshReview(result.review, result.files, context.priorBodies)) {
+        result = await examine(client, repo, context, reviewer, preview, hooks, { stage1Only, threads })
+        if (
+          result.stage === "stage2" &&
+          result.steeredComplete &&
+          needsFreshReview(result.review, result.files, context.stage2Bodies)
+        ) {
           log("Ready to approve after fixes; starting a fresh review", pr.html_url)
           const { answers } = result.review
-          result = await examine(client, repo, result.context, reviewer, preview, hooks, true)
-          result.review.answers.unshift(...answers)
+          const freshResult = await examine(client, repo, result.context, reviewer, preview, hooks, {
+            fresh: true,
+            threads: preview ? threads : loadPrThreads(pr.html_url),
+          })
+          if (freshResult.stage === "stage2") {
+            freshResult.review.answers.unshift(...answers)
+            result = freshResult
+          }
         }
       } catch (error) {
         await pendingCheck
@@ -380,30 +467,52 @@ async function processPull(client: GitHub, repo: string, number: number, job?: R
       }
       targetContext = result.context
       key = digest([targetContext.event, reviewer])
-      findingCount = (result.review.highLevelFindings?.length ?? 0) + result.review.findings.length
-      body = payload(
-        targetContext.pr.head.sha,
-        reviewer,
-        key,
-        result.review,
-        result.files,
-        targetContext.hasNewDiscussion,
-        result.screenshots,
-        result.second,
-      )
-      if (preview) {
-        console.log(JSON.stringify(body, null, 2))
-        continue
+      if (result.stage === "stage1") {
+        body = stage1Payload(
+          targetContext.pr.head.sha,
+          reviewer,
+          key,
+          result.stage1,
+          result.round,
+          targetContext.hasNewDiscussion,
+          result.second,
+        )
+        outcome = stage1CheckOutcome(
+          result.stage1.highLevelFindings.length,
+          reviewer,
+          result.round,
+          result.stage1.escalate,
+        )
+        if (preview) {
+          console.log(JSON.stringify({ stage: "stage1", stage1: result.stage1, payload: body }, null, 2))
+          continue
+        }
+      } else {
+        const findingCount = (result.review.highLevelFindings?.length ?? 0) + result.review.findings.length
+        body = payload(
+          targetContext.pr.head.sha,
+          reviewer,
+          key,
+          result.review,
+          result.files,
+          targetContext.hasNewDiscussion,
+          result.screenshots,
+          result.second,
+        )
+        outcome = checkOutcome(body.event, findingCount, reviewer)
+        if (preview) {
+          console.log(JSON.stringify(body, null, 2))
+          continue
+        }
       }
       // A GitHub outage should retry delivery without starting another model turn.
-      db.run("INSERT OR REPLACE INTO drafts VALUES (?, ?)", [key, JSON.stringify(body)])
+      db.run("INSERT OR REPLACE INTO drafts VALUES (?, ?)", [key, JSON.stringify({ body, outcome } satisfies SavedDraft)])
     }
     const current = await client.load(repo, number)
     if (current.eligible && current.event === targetContext.event && !current.receipts.has(key)) {
       try {
         const posted = await client.request<{ html_url?: string }>(targetContext.path + "/reviews", body)
         log("Reviewed", targetContext.pr.html_url, app?.botLogin ?? client.account, reviewer.model, body.event, body.comments.length, "inline")
-        const outcome = checkOutcome(body.event, findingCount, reviewer)
         if (!checkId || checkSha !== targetContext.pr.head.sha) {
           checkId = await client.startCheck(repo, targetContext.pr.head.sha, outcome.title, outcome.summary)
         }
@@ -445,7 +554,7 @@ if (command === "setup") {
     console.log(`Open this URL to create and connect the GitHub App:\n${env.PUBLIC_URL.replace(/\/+$/, "")}/setup?token=${token}`)
   }
 } else if (command === "preview") {
-  const match = /^https:\/\/github\.com\/([\w-]+)\/([\w.-]+)\/pull\/(\d+)\/?$/i.exec(url)
+  const match = /^https:\/\/github\.com\/([\w-]+)\/([\w.-]+)\/pull\/(\d+)\/?$/i.exec(url!)
   if (!match) throw new Error("Expected a GitHub PR URL (https://github.com/owner/repo/pull/123)")
   const repo = `${match[1]}/${match[2]}`
   let client: GitHub | undefined

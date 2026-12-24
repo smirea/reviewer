@@ -1,6 +1,24 @@
 import { expect, test } from "bun:test"
 import { reviewers } from "../reviewers"
-import { checkOutcome, discussion, hasMultiReview, inferPriorReviewers, isLargePr, needsFreshReview, payload, pickSecondReviewer, reviewerFromTags, steerMessage, type Message, type Pull } from "./review"
+import {
+  checkOutcome,
+  discussion,
+  formatDiffStat,
+  hasMultiReview,
+  inferPriorReviewers,
+  isLargePr,
+  needsFreshReview,
+  needsStage1,
+  payload,
+  pickSecondReviewer,
+  reviewerFromTags,
+  stage1CheckOutcome,
+  stage1Payload,
+  steerMessage,
+  type Message,
+  type Pull,
+  type Stage1Review,
+} from "./review"
 
 const pr: Pull = {
   node_id: "pr", number: 1, title: "", body: null, html_url: "https://github.com/me/app/pull/1",
@@ -182,11 +200,11 @@ test("Reviewer check run conclusions map approve to success and findings or open
 
 test("Commit tags pick a reviewer from the other model family only when every commit agrees on the author's family", () => {
   const pick = (...subjects: string[]) => reviewerFromTags(subjects.map(message => ({ sha: "a", commit: { message } })))
-  expect(pick("feat: a (by antigravity/gemini-4-neon)", "fix: b (by antigravity/gemini-4-neon)\n\nBody")).toBe("opus")
-  expect(pick("feat: a (by claude-code/claude-opus-5-5)", "fix: b (by codex/gpt-6-3-astra)")).toBe("neon")
-  expect(pick("feat: a (by antigravity/gemini-4-neon)", "Merge branch 'master' into x")).toBe("opus")
-  expect(pick("feat: a (by antigravity/gemini-4-neon)", "fix: b (by claude-code/claude-opus-5-5)")).toBeUndefined()
-  expect(pick("feat: a (by antigravity/gemini-4-neon)", "fix: untagged")).toBeUndefined()
+  expect(pick("feat: a (by codex/gpt-6-3-astra)", "fix: b (by codex/gpt-6-3-astra)\n\nBody")).toBe("opus")
+  expect(pick("feat: a (by claude-code/claude-opus-5-6)", "fix: b (by antigravity/gemini-4-neon)")).toBe("astra")
+  expect(pick("feat: a (by codex/gpt-6-3-astra)", "Merge branch 'master' into x")).toBe("opus")
+  expect(pick("feat: a (by codex/gpt-6-3-astra)", "fix: b (by claude-code/claude-opus-5-6)")).toBeUndefined()
+  expect(pick("feat: a (by codex/gpt-6-3-astra)", "fix: untagged")).toBeUndefined()
   expect(pick()).toBeUndefined()
 })
 
@@ -203,11 +221,11 @@ test("A PR is large at 500 changed source lines or 20 source files, without coun
 })
 
 test("The second reviewer comes from a family that neither leads the review nor wrote the PR", () => {
-  const second = (lead: "opus" | "neon", tag: string) =>
+  const second = (lead: "opus" | "astra", tag: string) =>
     pickSecondReviewer(reviewers[lead], [{ sha: "a", commit: { message: `feat: a (by ${tag})` } }]).model
-  expect(second("opus", "antigravity/gemini-4-neon")).toStartWith("gpt")
-  expect(second("neon", "claude-code/claude-opus-5-6")).toStartWith("gpt")
-  expect(second("neon", "codex/gpt-6-3-astra")).toStartWith("claude")
+  expect(second("astra", "antigravity/gemini-4-neon")).toStartWith("claude")
+  expect(second("astra", "claude-code/claude-opus-5-6")).toStartWith("gemini")
+  expect(second("opus", "codex/gpt-6-3-astra")).toStartWith("gemini")
 })
 
 test("A large PR gets exactly one fresh review, when the fixes for its first multi-review are about to be approved", () => {
@@ -243,4 +261,66 @@ test("A review counts as a multi-review, and keeps its lead, only when the secon
   for (const header of [body(true), body(true, []), body(false, [])]) {
     expect(inferPriorReviewers([header], Object.values(reviewers))).toEqual([reviewers.neon])
   }
+})
+
+test("Stage 1 runs at most twice, never approves or emits inline comments, and stays separate from Stage 2 receipts", () => {
+  expect(needsStage1(0, false)).toBe(true)
+  expect(needsStage1(1, false)).toBe(true)
+  expect(needsStage1(2, false)).toBe(false)
+  expect(needsStage1(0, true)).toBe(false)
+  expect(needsStage1(1, true)).toBe(false)
+
+  const sample: Stage1Review = {
+    proceed: false,
+    escalate: false,
+    gutCheck: "2.7k lines looked huge for emoji autocomplete; code confirmed 1.9k vendored table.",
+    skeptical: {
+      whyHere: "Only custom emoji existed.",
+      existingSolutions: "emojibase-data and marked already exist.",
+      realAskVsBuilt: "Added unasked picker search and vendored catalog.",
+    },
+    verdicts: { scope: "Extra picker search.", simplicity: "Over-engineered.", reuse: "Rebuilt marked.", cause: "Holds.", completeness: "Holds.", cleanup: "Holds." },
+    secondReviewed: true,
+    leadThreadId: "t-lead",
+    secondThreadId: "t-second",
+    highLevelFindings: [{ priority: "P1", foundBy: "both", body: "Drop vendored table and unasked picker search." }],
+    notesForStage2: ["Check emoticon triggers."],
+    answers: [],
+  }
+  const r1 = stage1Payload("abc", reviewers.opus, "a".repeat(64), sample, 1, true, reviewers.astra)
+  expect(r1.event).toBe("REQUEST_CHANGES")
+  expect(r1.comments).toEqual([])
+  expect(r1.body).toContain("<!-- reviewer:stage1:" + "a".repeat(64) + " -->")
+  expect(inferPriorReviewers([r1.body], Object.values(reviewers))).toEqual([reviewers.opus])
+  expect(stage1CheckOutcome(1, reviewers.opus, 1).conclusion).toBe("action_required")
+
+  const cleanStage1 = stage1Payload("abc", reviewers.opus, "b".repeat(64), { ...sample, proceed: true, highLevelFindings: [] }, 1)
+  expect(cleanStage1.event).toBe("COMMENT")
+  expect(cleanStage1.comments).toEqual([])
+
+  const escalated = stage1Payload("abc", reviewers.opus, "c".repeat(64), { ...sample, escalate: true }, 2)
+  expect(escalated.body).toContain("@smirea")
+  expect(stage1CheckOutcome(1, reviewers.opus, 2, true).title).toContain("Stage 1 escalated")
+
+  const botReview = (id: number, body: string): Message => ({
+    ...message, id, user: { login: "smirea-reviewer[bot]", type: "Bot" }, submitted_at: `2026-02-0${id}`, body,
+  })
+  const afterTwoStage1 = discussion(pr, [message], [botReview(2, r1.body), botReview(3, escalated.body)], [], "smirea-reviewer")
+  expect(afterTwoStage1.stage1Rounds).toBe(2)
+  expect(afterTwoStage1.hasStage2Review).toBe(false)
+  expect(afterTwoStage1.stage2Bodies).toEqual([])
+  expect(afterTwoStage1.receipts.has("a".repeat(64))).toBe(true)
+  expect(afterTwoStage1.receipts.has("c".repeat(64))).toBe(true)
+  expect(hasMultiReview(afterTwoStage1.stage2Bodies)).toBe(false)
+})
+
+test("Diffstat reports total line counts, file status breakdown, and omitted large files", () => {
+  const stat = formatDiffStat([
+    { filename: "packages/shared/src/emoji-data.ts", status: "added", additions: 1921, deletions: 0 },
+    { filename: "apps/web/src/lib/DraftComposer.svelte", status: "modified", additions: 70, deletions: 14 },
+    { filename: "old.ts", status: "removed", additions: 0, deletions: 20 },
+  ], 3)
+  expect(stat).toContain("3 files changed (+1991 / -34) — 1 added, 1 modified, 1 deleted")
+  expect(stat).toContain("- added packages/shared/src/emoji-data.ts (+1921 / -0)")
+  expect(stat).toContain("- removed old.ts (+0 / -20)")
 })
