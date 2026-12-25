@@ -4,13 +4,13 @@ import { isAbsolute, join, resolve, sep } from "node:path"
 import { uploadAsset, type Context, type GitHub } from "./github"
 import {
   formatDiffStat,
+  formatMessage,
   hasMultiReview,
   isLargePr,
   needsStage1,
   pickSecondReviewer,
   steerMessage,
   type FilePatch,
-  type Message,
   type Review,
   type Screenshot,
   type Stage1Review,
@@ -19,11 +19,6 @@ import {
 import { runStage1, runStage2, steerJoinedRun, steerThread } from "./t3"
 import { checkout } from "./checkout"
 import type { Reviewer } from "../reviewers"
-
-function formatMessage(m: Message) {
-  const location = m.path ? ` on ${m.path}${m.line ? `:${m.line}` : ""}` : ""
-  return `### @${m.user?.login ?? "unknown"}${location}\n${m.body!.trim()}`
-}
 
 function formatDiscussion({ messages, lastReview, newCommentIds }: Context) {
   const earlier = lastReview ? messages.filter(m => !newCommentIds.has(m.id)) : []
@@ -209,6 +204,10 @@ export async function examine(
       const steerMessageIds: string[] = []
       let hideDiscussion = fresh
 
+      // False when a live update never reached the run that produced the result.
+      const steersDelivered = async (id: string | undefined) =>
+        !pendingNotify && !steerMissed && (!id || await steerJoinedRun(id, steerMessageIds))
+
       const applyUpdate = async (): Promise<boolean> => {
         if (!running) {
           steerMissed = true
@@ -306,11 +305,7 @@ export async function examine(
         if (stage1Only || !stage1.proceed) {
           running = false
           await updateChain
-          const steeredComplete = !pendingNotify && !steerMissed && (
-            !steerMessageIds.length || !threadId
-              ? true
-              : await steerJoinedRun(threadId, steerMessageIds)
-          )
+          const steeredComplete = await steersDelivered(threadId)
           return {
             stage: "stage1",
             round: stage1Round,
@@ -355,11 +350,7 @@ export async function examine(
       if (review.leadThreadId && !fresh) savedThreads.stage2LeadThreadId = review.leadThreadId
       hooks.onThreads?.({ ...savedThreads })
 
-      const steeredComplete = !pendingNotify && !steerMissed && (
-        !steerMessageIds.length || !finalThreadId
-          ? true
-          : await steerJoinedRun(finalThreadId, steerMessageIds)
-      )
+      const steeredComplete = await steersDelivered(finalThreadId)
       const screenshots = await uploadScreenshots(
         client,
         repo,

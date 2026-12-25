@@ -170,17 +170,6 @@ export async function steerJoinedRun(threadId: string, messageIds: string[]): Pr
   return messageIds.every(id => !separate.has(id))
 }
 
-function sleep(ms: number) {
-  let timer: ReturnType<typeof setTimeout>
-  return {
-    promise: new Promise<false>(resolve => {
-      timer = setTimeout(() => resolve(false), ms)
-      timer.unref()
-    }),
-    cancel: () => clearTimeout(timer),
-  }
-}
-
 async function runPickerTurn<T>({
   title,
   pickerThreadId,
@@ -219,10 +208,7 @@ async function runPickerTurn<T>({
   // doesn't sit in the active list.
   let grouped: string | undefined
   for (let attempt = 0; !grouped && attempt < 12; attempt++) {
-    const waiter = sleep(500)
-    const exited = await Promise.race([child.exited.then(() => true), waiter.promise])
-    waiter.cancel()
-    if (exited) break
+    if (await Promise.race([child.exited.then(() => true), Bun.sleep(500)])) break
     try {
       const thread = (await threads()).find(t => prior
         ? t.threadId === prior.threadId && t.latestRunId !== prior.latestRunId

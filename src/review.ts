@@ -478,6 +478,11 @@ export function checkOutcome(
   }
 }
 
+export function formatMessage(m: Message) {
+  const location = m.path ? ` on ${m.path}${m.line ? `:${m.line}` : ""}` : ""
+  return `### @${m.user?.login ?? "unknown"}${location}\n${(m.body ?? "").trim()}`
+}
+
 export function steerMessage(
   prev: { sha: string, human: Message[] },
   next: { sha: string, human: Message[] },
@@ -493,11 +498,7 @@ export function steerMessage(
   const prevBodies = new Map(prev.human.map(m => [m.id, m.body ?? ""]))
   const fresh = next.human.filter(m => !prevBodies.has(m.id) || prevBodies.get(m.id) !== (m.body ?? ""))
   if (fresh.length) {
-    const formatted = fresh.map(m => {
-      const location = m.path ? ` on ${m.path}${m.line ? `:${m.line}` : ""}` : ""
-      return `### @${m.user?.login ?? "unknown"}${location}\n${(m.body ?? "").trim()}`
-    }).join("\n\n")
-    parts.push(`New human comment(s) on the PR:\n\n${formatted}`)
+    parts.push(`New human comment(s) on the PR:\n\n${fresh.map(formatMessage).join("\n\n")}`)
   }
   if (!parts.length) return undefined
   parts.push(

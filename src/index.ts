@@ -176,10 +176,8 @@ function enqueueReview(job: ReviewJob) {
 
 function drain() {
   if (!app) return
-  while (active.size < MAX_CONCURRENT && queued.size > 0) {
-    const first = queued.entries().next().value
-    if (!first) break
-    const [prKey, job] = first
+  for (const [prKey, job] of queued) {
+    if (active.size >= MAX_CONCURRENT) break
     queued.delete(prKey)
     active.add(prKey)
     const client = app.forInstallation(job.installationId, job.account)

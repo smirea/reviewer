@@ -93,6 +93,19 @@ async function githubFetch(label: string, token: string, pathOrUrl: string, body
   return response
 }
 
+async function paginate<T>(fetchPage: (pathOrUrl: string) => Promise<Response>, path: string) {
+  const rows: T[] = []
+  let next: string | undefined = `${path}?per_page=100`
+  while (next) {
+    const response = await fetchPage(next)
+    rows.push(...await response.json() as T[])
+    const link = response.headers.get("link") ?? ""
+    const match = /<([^>]+)>;\s*rel="next"/.exec(link)
+    next = match?.[1]?.startsWith(api) ? match[1] : undefined
+  }
+  return rows
+}
+
 function makeClient(account: string, getToken: () => Promise<string>, appSlug?: string) {
   async function raw(pathOrUrl: string, body?: unknown, method?: string) {
     return githubFetch(account, await getToken(), pathOrUrl, body, method)
@@ -102,18 +115,7 @@ function makeClient(account: string, getToken: () => Promise<string>, appSlug?: 
     return (await raw(path, body, method)).json() as Promise<T>
   }
 
-  async function pages<T>(path: string) {
-    const rows: T[] = []
-    let next: string | undefined = `${path}?per_page=100`
-    while (next) {
-      const response = await raw(next)
-      rows.push(...await response.json() as T[])
-      const link = response.headers.get("link") ?? ""
-      const match = /<([^>]+)>;\s*rel="next"/.exec(link)
-      next = match?.[1]?.startsWith(api) ? match[1] : undefined
-    }
-    return rows
-  }
+  const pages = <T>(path: string) => paginate<T>(raw, path)
 
   async function search() {
     const prs: Candidate[] = []
@@ -227,19 +229,6 @@ export function createApp(config: AppConfig) {
     return (await appRaw(path, body)).json() as Promise<T>
   }
 
-  async function installations(): Promise<Installation[]> {
-    const rows: Installation[] = []
-    let next: string | undefined = "app/installations?per_page=100"
-    while (next) {
-      const response = await appRaw(next)
-      rows.push(...await response.json() as Installation[])
-      const link = response.headers.get("link") ?? ""
-      const match = /<([^>]+)>;\s*rel="next"/.exec(link)
-      next = match?.[1]?.startsWith(api) ? match[1] : undefined
-    }
-    return rows
-  }
-
   async function installationToken(installationId: number) {
     const cached = tokenCache.get(installationId)
     if (cached && Date.now() < cached.expiresAt - 5 * 60_000) return cached.token
@@ -275,7 +264,7 @@ export function createApp(config: AppConfig) {
     config,
     slug: config.slug,
     botLogin: `${config.slug}[bot]`,
-    installations,
+    installations: () => paginate<Installation>(appRaw, "app/installations"),
     forInstallation,
     forRepo,
   }
