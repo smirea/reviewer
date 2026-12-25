@@ -99,6 +99,8 @@ type Thread = {
   model?: string
   group?: { id: string }
   latestRunId?: string | null
+  status: string
+  pendingBackgroundTasks?: unknown[]
   waitingForInput: boolean
 }
 
@@ -107,18 +109,15 @@ async function threads(): Promise<Thread[]> {
 }
 
 // Reuse the PR's persistent picker thread across Stage 1, Stage 2, commits, and follow-up comments.
-async function findPickerThread(title: string, preferredId?: string) {
-  const all = await threads()
-  if (preferredId) {
-    const byId = all.find(t => t.threadId === preferredId && !t.waitingForInput)
-    if (byId) return byId
-  }
-  return all.find(t =>
-    t.title === title &&
-    t.providerInstanceId === selector.provider &&
-    t.model === selector.model &&
-    !t.waitingForInput
+export function findPickerThread(all: Thread[], title: string, preferredId?: string) {
+  // On a busy thread, t3 send --wait returns after the picker launches its delegate,
+  // before the completion turn submits the structured review.
+  const picker = all.find(t => t.threadId === preferredId) ?? all.find(t =>
+    t.title === title && t.providerInstanceId === selector.provider && t.model === selector.model
   )
+  if (picker?.status === "completed" && !picker.waitingForInput && !picker.pendingBackgroundTasks?.length) {
+    return picker
+  }
 }
 
 const ACTIVE_RUN_STATUSES = new Set(["preparing", "starting", "running", "waiting"])
@@ -170,6 +169,15 @@ export async function steerJoinedRun(threadId: string, messageIds: string[]): Pr
   return messageIds.every(id => !separate.has(id))
 }
 
+// A resumed delegate wakes its original parent, even if a different picker sends the follow-up.
+async function ownsDelegate(picker: Thread | undefined, threadId: string) {
+  if (!picker) return false
+  const { subagents } = await rpc<{ subagents: { childThreadId?: string }[] }>(
+    "orchestration.getThreadProjection", { threadId: picker.threadId },
+  )
+  return subagents.some(agent => agent.childThreadId === threadId)
+}
+
 async function runPickerTurn<T>({
   title,
   pickerThreadId,
@@ -182,14 +190,14 @@ async function runPickerTurn<T>({
   title: string
   pickerThreadId?: string
   newThread?: boolean
-  brief: string
+  brief: (picker?: Thread) => Promise<string> | string
   schemaPath: string
   timeoutMs?: number
   onThread?: (threadId: string) => void
 }): Promise<{ output: T, threadId: string }> {
   await ensureProject()
   const args = Object.entries(selector.options ?? {}).flatMap(([k, v]) => ["--option", `${k}=${v}`])
-  const prior = newThread ? undefined : await findPickerThread(title, pickerThreadId)
+  const prior = newThread ? undefined : findPickerThread(await threads(), title, pickerThreadId)
   if (prior) onThread?.(prior.threadId)
   // The brief goes through stdin: on the command line, a reviewer cleaning up with `pkill -f <checkout>` would match
   // the path in it and kill this CLI, losing the finished review.
@@ -200,7 +208,7 @@ async function runPickerTurn<T>({
   const child = Bun.spawn([
     "t3", "thread", ...command,
     "--output-schema", schemaPath, "--wait", "--json",
-  ], { stdin: new Blob([brief]), stdout: "pipe", stderr: "pipe", timeout: timeoutMs })
+  ], { stdin: new Blob([await brief(prior)]), stdout: "pipe", stderr: "pipe", timeout: timeoutMs })
   const outputText = new Response(child.stdout).text()
   const errorText = new Response(child.stderr).text()
 
@@ -353,7 +361,7 @@ ${stage1ReplyFormat}`
     ))
   }
 
-  const pickerBrief = round > 1 && priorStage1ThreadId
+  const pickerBrief = async (picker?: Thread) => round > 1 && priorStage1ThreadId && await ownsDelegate(picker, priorStage1ThreadId)
     ? `You are the PR review coordinator (picker thread) running Stage 1 (round ${round} of 2) for ${title} at commit ${headSha}.
 Do NOT read the codebase or review the PR yourself. Your ONLY job is to delegate to the Stage 1 reviewer and return its result faithfully via t3_submit_output.
 1. Continue the existing Stage 1 reviewer child thread ${JSON.stringify(priorStage1ThreadId)} using t3_thread_send (if deferred, call tool_search for "t3_thread_send" then tool_call) with message:
@@ -470,13 +478,12 @@ You are the second Stage 2 reviewer of a large PR. Do your own full Stage 2 revi
 ${stage2ReplyFormat}`)
   }
 
-  const resumeLead = !fresh && !second && !!priorStage2ThreadId
   const delegateTitle = (model: string) => `${fresh ? "Fresh review" : "Stage 2"} · ${model}`
   const reconcileNote = discussionPath
     ? ` After comparing both fresh reviews, read the earlier discussion at ${JSON.stringify(discussionPath)} and drop a finding only if the discussion settled it for a reason that holds (keep anything called fixed that isn't; questions there are already answered).`
     : ""
 
-  const pickerBrief = resumeLead
+  const pickerBrief = async (picker?: Thread) => !fresh && !second && priorStage2ThreadId && await ownsDelegate(picker, priorStage2ThreadId)
     ? `You are the PR review coordinator (picker thread) continuing Stage 2 for ${title} at commit ${headSha}.
 Do NOT read the codebase or review the PR yourself. Your ONLY job is to send this follow-up to the Stage 2 reviewer and return its result faithfully via t3_submit_output.
 1. Continue the existing Stage 2 reviewer child thread ${JSON.stringify(priorStage2ThreadId)} using t3_thread_send (if deferred, call tool_search for "t3_thread_send" then tool_call) with message:
@@ -553,7 +560,7 @@ ${input}`
     const { output, threadId } = await runPickerTurn<{ reviewer: ReviewerId, reason: string }>({
       title,
       newThread: preview,
-      brief,
+      brief: () => brief,
       schemaPath,
       timeoutMs: 3 * 60_000,
     })
