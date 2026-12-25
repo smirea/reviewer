@@ -99,6 +99,8 @@ type Thread = {
   model?: string
   group?: { id: string }
   latestRunId?: string | null
+  status: string
+  pendingBackgroundTasks?: unknown[]
   waitingForInput: boolean
 }
 
@@ -107,18 +109,15 @@ async function threads(): Promise<Thread[]> {
 }
 
 // Reuse the PR's persistent picker thread across Stage 1, Stage 2, commits, and follow-up comments.
-async function findPickerThread(title: string, preferredId?: string) {
-  const all = await threads()
-  if (preferredId) {
-    const byId = all.find(t => t.threadId === preferredId && !t.waitingForInput)
-    if (byId) return byId
-  }
-  return all.find(t =>
-    t.title === title &&
-    t.providerInstanceId === selector.provider &&
-    t.model === selector.model &&
-    !t.waitingForInput
+export function findPickerThread(all: Thread[], title: string, preferredId?: string) {
+  // On a busy thread, t3 send --wait returns after the picker launches its delegate,
+  // before the completion turn submits the structured review.
+  const picker = all.find(t => t.threadId === preferredId) ?? all.find(t =>
+    t.title === title && t.providerInstanceId === selector.provider && t.model === selector.model
   )
+  if (picker?.status === "completed" && !picker.waitingForInput && !picker.pendingBackgroundTasks?.length) {
+    return picker
+  }
 }
 
 const ACTIVE_RUN_STATUSES = new Set(["preparing", "starting", "running", "waiting"])
@@ -189,7 +188,7 @@ async function runPickerTurn<T>({
 }): Promise<{ output: T, threadId: string }> {
   await ensureProject()
   const args = Object.entries(selector.options ?? {}).flatMap(([k, v]) => ["--option", `${k}=${v}`])
-  const prior = newThread ? undefined : await findPickerThread(title, pickerThreadId)
+  const prior = newThread ? undefined : findPickerThread(await threads(), title, pickerThreadId)
   if (prior) onThread?.(prior.threadId)
   // The brief goes through stdin: on the command line, a reviewer cleaning up with `pkill -f <checkout>` would match
   // the path in it and kill this CLI, losing the finished review.

@@ -196,7 +196,8 @@ export async function examine(
     ])
     const tree = await checkout(repo, latestContext.pr, await client.getToken())
     try {
-      let threadId: string | undefined = savedThreads.pickerThreadId
+      // Queue steers until this attempt confirms which picker it can use.
+      let threadId: string | undefined
       let running = true
       let pendingNotify = false
       let steerMissed = false
