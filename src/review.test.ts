@@ -279,14 +279,12 @@ test("Stage 1 runs at most twice, never approves or emits inline comments, and s
       realAskVsBuilt: "Added unasked picker search and vendored catalog.",
     },
     verdicts: { scope: "Extra picker search.", simplicity: "Over-engineered.", reuse: "Rebuilt marked.", cause: "Holds.", completeness: "Holds.", cleanup: "Holds." },
-    secondReviewed: true,
     leadThreadId: "t-lead",
-    secondThreadId: "t-second",
-    highLevelFindings: [{ priority: "P1", foundBy: "both", body: "Drop vendored table and unasked picker search." }],
+    highLevelFindings: [{ priority: "P1", body: "Drop vendored table and unasked picker search." }],
     notesForStage2: ["Check emoticon triggers."],
     answers: [],
   }
-  const r1 = stage1Payload("abc", reviewers.opus, "a".repeat(64), sample, 1, true, reviewers.astra)
+  const r1 = stage1Payload("abc", reviewers.opus, "a".repeat(64), sample, 1)
   expect(r1.event).toBe("REQUEST_CHANGES")
   expect(r1.comments).toEqual([])
   expect(r1.body).toContain("<!-- reviewer:stage1:" + "a".repeat(64) + " -->")

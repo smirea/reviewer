@@ -65,7 +65,7 @@ db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
 db.run("CREATE TABLE IF NOT EXISTS scans (pr TEXT PRIMARY KEY, stamp TEXT, until_ms INTEGER)")
 db.run("CREATE TABLE IF NOT EXISTS drafts (key TEXT PRIMARY KEY, body TEXT)")
 db.run("CREATE TABLE IF NOT EXISTS pr_reviewers (pr TEXT PRIMARY KEY, family TEXT NOT NULL, reason TEXT NOT NULL, reviewers TEXT NOT NULL, decided_at TEXT NOT NULL)")
-db.run("CREATE TABLE IF NOT EXISTS pr_threads (pr TEXT PRIMARY KEY, picker_thread_id TEXT, stage1_lead_thread_id TEXT, stage1_second_thread_id TEXT, stage2_lead_thread_id TEXT, updated_at TEXT NOT NULL)")
+db.run("CREATE TABLE IF NOT EXISTS pr_threads (pr TEXT PRIMARY KEY, picker_thread_id TEXT, stage1_lead_thread_id TEXT, stage2_lead_thread_id TEXT, updated_at TEXT NOT NULL)")
 const recent = db.query("SELECT 1 FROM scans WHERE pr=? AND stamp=? AND until_ms>?")
 const remember = db.query("INSERT OR REPLACE INTO scans VALUES (?, ?, ?)")
 const log = (...values: unknown[]) => console.log(new Date().toISOString(), ...values)
@@ -244,27 +244,24 @@ function loadPrThreads(prUrl: string): PrThreads {
   const row = db.query<{
     picker_thread_id: string | null
     stage1_lead_thread_id: string | null
-    stage1_second_thread_id: string | null
     stage2_lead_thread_id: string | null
-  }, [string]>("SELECT picker_thread_id, stage1_lead_thread_id, stage1_second_thread_id, stage2_lead_thread_id FROM pr_threads WHERE pr=?")
+  }, [string]>("SELECT picker_thread_id, stage1_lead_thread_id, stage2_lead_thread_id FROM pr_threads WHERE pr=?")
     .get(prUrl)
   if (!row) return {}
   return {
     pickerThreadId: row.picker_thread_id ?? undefined,
     stage1LeadThreadId: row.stage1_lead_thread_id ?? undefined,
-    stage1SecondThreadId: row.stage1_second_thread_id ?? undefined,
     stage2LeadThreadId: row.stage2_lead_thread_id ?? undefined,
   }
 }
 
 function savePrThreads(prUrl: string, threads: PrThreads) {
   db.run(
-    "INSERT OR REPLACE INTO pr_threads VALUES (?, ?, ?, ?, ?, ?)",
+    "INSERT OR REPLACE INTO pr_threads VALUES (?, ?, ?, ?, ?)",
     [
       prUrl,
       threads.pickerThreadId ?? null,
       threads.stage1LeadThreadId ?? null,
-      threads.stage1SecondThreadId ?? null,
       threads.stage2LeadThreadId ?? null,
       new Date().toISOString(),
     ],
@@ -473,7 +470,6 @@ async function processPull(client: GitHub, repo: string, number: number, job?: R
           result.stage1,
           result.round,
           targetContext.hasNewDiscussion,
-          result.second,
         )
         outcome = stage1CheckOutcome(
           result.stage1.highLevelFindings.length,

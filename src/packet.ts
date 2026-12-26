@@ -111,7 +111,6 @@ async function uploadScreenshots(
 export interface PrThreads {
   pickerThreadId?: string
   stage1LeadThreadId?: string
-  stage1SecondThreadId?: string
   stage2LeadThreadId?: string
 }
 
@@ -132,7 +131,6 @@ export type ExamineResult =
     files: FilePatch[]
     stage1: Stage1Review
     steeredComplete: boolean
-    second?: Reviewer
   }
   | {
     stage: "stage2"
@@ -276,12 +274,8 @@ export async function examine(
 
       if (shouldRunStage1) {
         await hooks.onStage?.("stage1", stage1Round)
-        const stage1Second = stage1Round === 1 && isLargePr(latestFiles)
-          ? pickSecondReviewer(reviewer, commits)
-          : undefined
         const { stage1, threadId: pickerId } = await runStage1({
           reviewer,
-          second: stage1Second,
           title,
           pickerThreadId: savedThreads.pickerThreadId,
           newThread: preview && !savedThreads.pickerThreadId,
@@ -300,7 +294,6 @@ export async function examine(
         threadId = pickerId
         savedThreads.pickerThreadId = pickerId
         savedThreads.stage1LeadThreadId = stage1.leadThreadId
-        if (stage1.secondThreadId) savedThreads.stage1SecondThreadId = stage1.secondThreadId
         hooks.onThreads?.({ ...savedThreads })
 
         if (stage1Only || !stage1.proceed) {
@@ -314,7 +307,6 @@ export async function examine(
             files: latestFiles,
             stage1,
             steeredComplete,
-            second: stage1Second,
           }
         }
       }
@@ -324,15 +316,13 @@ export async function examine(
       const stage2Second = (fresh || (isLargePr(latestFiles) && !hasMultiReview(latestContext.stage2Bodies)))
         ? pickSecondReviewer(reviewer, commits)
         : undefined
-      const stage1ThreadIds = [savedThreads.stage1LeadThreadId, savedThreads.stage1SecondThreadId]
-        .filter((t): t is string => !!t)
       const { review, threadId: finishedThreadId } = await runStage2({
         reviewer,
         second: stage2Second,
         title,
         pickerThreadId: savedThreads.pickerThreadId,
         newThread: preview && !startedPicker && !savedThreads.pickerThreadId,
-        stage1ThreadIds,
+        stage1ThreadId: savedThreads.stage1LeadThreadId,
         priorStage2ThreadId: savedThreads.stage2LeadThreadId,
         diffPacketPath,
         worktree: tree.path,

@@ -86,9 +86,7 @@ export interface Stage1Review {
     realAskVsBuilt: string
   }
   verdicts: Record<string, string>
-  secondReviewed?: boolean
   leadThreadId: string
-  secondThreadId?: string
   highLevelFindings: HighLevelFinding[]
   notesForStage2: string[]
   answers: string[]
@@ -336,26 +334,23 @@ export function stage1Payload(
   stage1: Stage1Review,
   round: number,
   allowAnswers = true,
-  second?: Reviewer,
 ) {
   const highLevel = stage1.highLevelFindings ?? []
   const count = highLevel.length
   const event: "REQUEST_CHANGES" | "COMMENT" = count ? "REQUEST_CHANGES" : "COMMENT"
-  const { parts, credit } = multiReviewHeaderParts(reviewerLabel(reviewer), reviewer, second, stage1.secondReviewed)
   const roundNote = round > 1 ? ` (round ${round} of ${maxStage1Rounds})` : ""
   const badge = count
     ? `**Stage 1${roundNote} · ${count} approach finding${count === 1 ? "" : "s"}**`
     : `**Stage 1${roundNote} · Approach clear (proceed to Stage 2)**`
-  parts.unshift(badge)
-  const summary = [parts.join(" · ")]
+  const summary = [`${badge} · ${reviewerLabel(reviewer)}`]
   if (stage1.escalate && round >= maxStage1Rounds) {
     summary.push(
       `> **Needs owner input (@smirea):** Stage 1 reached its ${maxStage1Rounds}-round limit without resolving the approach disagreement below. Reply with your call to unblock Stage 2.`,
     )
   }
-  for (const { priority, body, foundBy } of highLevel) {
+  for (const { priority, body } of highLevel) {
     const text = body.trim()
-    if (text) summary.push(`**[${priority}]** ${text}${credit(foundBy)}`)
+    if (text) summary.push(`**[${priority}]** ${text}`)
   }
   if (allowAnswers) {
     for (const answer of stage1.answers) {
