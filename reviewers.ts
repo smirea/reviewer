@@ -41,8 +41,8 @@ export const secondReviewers: { family: Family, reviewer: Reviewer }[] = [
   { family: "gpt", reviewer: reviewers.astra },
 ]
 
-// Changed lines (additions + deletions) or files (for wide refactors) of source code. Fixtures, assets, docs and generated files don't count.
-export const largePr = { lines: 500, files: 20 }
+// Changed lines (additions + deletions) of source code. Fixtures, assets, docs and generated files don't count.
+export const largePrLines = 500
 export const defaultReviewer: ReviewerId = "astra"
 
 export const selectorPrompt = `

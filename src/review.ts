@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { largePr, secondReviewers, type Family, type Reviewer, type ReviewerId } from "../reviewers"
+import { largePrLines, secondReviewers, type Family, type Reviewer, type ReviewerId } from "../reviewers"
 
 export interface Message {
   node_id: string
@@ -166,7 +166,7 @@ const notSource = /(?:^|\/)(?:__)?(?:fixtures?|snapshots?|mocks?|generated|vendo
 
 export function isLargePr(files: FilePatch[]) {
   const source = files.filter(f => sourceFile.test(f.filename) && !notSource.test(f.filename))
-  return source.length >= largePr.files || source.reduce((sum, f) => sum + (f.changes ?? 0), 0) >= largePr.lines
+  return source.reduce((sum, f) => sum + (f.changes ?? 0), 0) >= largePrLines
 }
 
 export function pickSecondReviewer(lead: Reviewer, commits: Commit[]): Reviewer {
