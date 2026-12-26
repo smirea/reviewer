@@ -12,10 +12,12 @@ import {
   classificationInput,
   digest,
   inferPriorReviewers,
+  isOutdated,
   needsFreshReview,
   payload,
   reviewerFromTags,
   reviewerLabel,
+  seenMarker,
   stage1CheckOutcome,
   stage1Payload,
 } from "./review"
@@ -26,6 +28,9 @@ import { appManifest, exchangeManifestCode, isAllowedAccount, parseWebhook, setu
 
 const MAX_CONCURRENT = 4
 const SYNC_INTERVAL_MS = 15 * 60_000
+// Authors push and then reply to each finding over the next seconds. Starting right away misses those replies, so wait
+// until a PR has been quiet this long.
+const QUIET_MS = 30_000
 const [command, ...restArgs] = Bun.argv.slice(2)
 const stage1Only = command === "preview" && restArgs.includes("--stage1")
 const url = command === "preview" ? restArgs.find(arg => !arg.startsWith("--")) : restArgs[0]
@@ -143,6 +148,7 @@ interface ReviewJob {
 
 const active = new Set<string>()
 const activeSteers = new Map<string, () => Promise<boolean>>()
+const settling = new Map<string, Timer>()
 const queued = new Map<string, ReviewJob>()
 const dirty = new Map<string, ReviewJob>()
 
@@ -170,14 +176,19 @@ function enqueueReview(job: ReviewJob) {
     }
     return
   }
-  queued.set(prKey, job)
-  drain()
+  clearTimeout(settling.get(prKey))
+  settling.set(prKey, setTimeout(() => {
+    settling.delete(prKey)
+    queued.set(prKey, job)
+    drain()
+  }, QUIET_MS))
 }
 
 function drain() {
   if (!app) return
   for (const [prKey, job] of queued) {
     if (active.size >= MAX_CONCURRENT) break
+    if (active.has(prKey)) continue
     queued.delete(prKey)
     active.add(prKey)
     const client = app.forInstallation(job.installationId, job.account)
@@ -195,7 +206,7 @@ function drain() {
         const followUp = dirty.get(prKey)
         if (followUp) {
           dirty.delete(prKey)
-          queued.set(prKey, followUp)
+          enqueueReview(followUp)
         }
         drain()
       })
@@ -354,6 +365,7 @@ async function processPull(client: GitHub, repo: string, number: number, job?: R
     const draftRow = db.query<{ body: string }, [string]>("SELECT body FROM drafts WHERE key=?").get(key)
     let body: SavedDraft["body"]
     let outcome: SavedDraft["outcome"]
+    let stage: "stage1" | "stage2" | undefined
     let checkId: number | undefined
     let checkSha = pr.head.sha
     let pendingCheck: Promise<unknown> = Promise.resolve()
@@ -418,14 +430,14 @@ async function processPull(client: GitHub, repo: string, number: number, job?: R
           },
         }
         result = await examine(client, repo, context, reviewer, preview, hooks, { stage1Only, threads })
-        if (
-          result.stage === "stage2" &&
-          result.steeredComplete &&
-          needsFreshReview(result.review, result.files, context.stage2Bodies)
-        ) {
+        // Start from the PR as it is now, unless a new commit already outdated this review.
+        const latest = result.stage === "stage2" && needsFreshReview(result.review, result.files, context.stage2Bodies)
+          ? await client.load(repo, number)
+          : undefined
+        if (result.stage === "stage2" && latest && !isOutdated("stage2", result.context, latest)) {
           log("Ready to approve after fixes; starting a fresh review", pr.html_url)
           const { answers } = result.review
-          const freshResult = await examine(client, repo, result.context, reviewer, preview, hooks, {
+          const freshResult = await examine(client, repo, latest, reviewer, preview, hooks, {
             fresh: true,
             threads: preview ? threads : loadPrThreads(pr.html_url),
           })
@@ -448,18 +460,7 @@ async function processPull(client: GitHub, repo: string, number: number, job?: R
         activeSteers.delete(prKey)
       }
       await pendingCheck
-      if (!result.steeredComplete) {
-        log("Steer arrived after active turn finished; queueing follow-up", pr.html_url)
-        await client.finishCheck(
-          repo,
-          checkId,
-          "neutral",
-          `Superseded · ${label}`,
-          "Newer PR activity arrived as the review finished; follow-up review queued.",
-        )
-        if (job) dirty.set(prKey, job)
-        continue
-      }
+      stage = result.stage
       targetContext = result.context
       key = digest([targetContext.event, reviewer])
       if (result.stage === "stage1") {
@@ -499,11 +500,12 @@ async function processPull(client: GitHub, repo: string, number: number, job?: R
           continue
         }
       }
+      body.body += seenMarker(targetContext.human)
       // A GitHub outage should retry delivery without starting another model turn.
       db.run("INSERT OR REPLACE INTO drafts VALUES (?, ?)", [key, JSON.stringify({ body, outcome } satisfies SavedDraft)])
     }
     const current = await client.load(repo, number)
-    if (current.eligible && current.event === targetContext.event && !current.receipts.has(key)) {
+    if (current.eligible && !isOutdated(stage, targetContext, current) && !current.receipts.has(key)) {
       try {
         const posted = await client.request<{ html_url?: string }>(targetContext.path + "/reviews", body)
         log("Reviewed", targetContext.pr.html_url, app?.botLogin ?? client.account, reviewer.model, body.event, body.comments.length, "inline")
@@ -511,6 +513,10 @@ async function processPull(client: GitHub, repo: string, number: number, job?: R
           checkId = await client.startCheck(repo, targetContext.pr.head.sha, outcome.title, outcome.summary)
         }
         await client.finishCheck(repo, checkId, outcome.conclusion, outcome.title, outcome.summary, posted.html_url)
+        if (job && current.event !== targetContext.event) {
+          log("Newer comments arrived during the review; queueing follow-up", targetContext.pr.html_url)
+          dirty.set(prKey, job)
+        }
       } catch (error) {
         if (error instanceof HttpError && error.status >= 400 && error.status < 500 && error.status !== 429) {
           db.run("DELETE FROM drafts WHERE key=?", [key])
@@ -586,7 +592,7 @@ if (command === "setup") {
           configured: !!app,
           app: app?.slug ?? null,
           active: active.size,
-          queued: queued.size,
+          queued: queued.size + settling.size,
         })
       }
 

@@ -130,7 +130,6 @@ export type ExamineResult =
     context: Context
     files: FilePatch[]
     stage1: Stage1Review
-    steeredComplete: boolean
   }
   | {
     stage: "stage2"
@@ -138,7 +137,6 @@ export type ExamineResult =
     files: FilePatch[]
     review: Review
     screenshots: UploadedScreenshot[]
-    steeredComplete: boolean
     second?: Reviewer
   }
 
@@ -198,25 +196,23 @@ export async function examine(
       let threadId: string | undefined
       let running = true
       let pendingNotify = false
-      let steerMissed = false
       let updateChain: Promise<unknown> = Promise.resolve()
-      const steerMessageIds: string[] = []
-      let hideDiscussion = fresh
+      let turnStart = { context, files: latestFiles }
+      let steerMessageIds: string[] = []
 
-      // False when a live update never reached the run that produced the result.
-      const steersDelivered = async (id: string | undefined) =>
-        !pendingNotify && !steerMissed && (!id || await steerJoinedRun(id, steerMessageIds))
+      // What the reviewer really saw. The picker sits idle while its reviewers work, so an update often can't reach
+      // it; latestContext only moves once one does, unless that update spilled into a separate run.
+      const seen = async (id: string) =>
+        await steerJoinedRun(id, steerMessageIds) ? { context: latestContext, files: latestFiles } : turnStart
 
-      const applyUpdate = async (): Promise<boolean> => {
-        if (!running) {
-          steerMissed = true
-          return false
-        }
+      // Between turns there is no run to steer; the next brief picks the update up from the packet.
+      const applyUpdate = async (steer = true): Promise<boolean> => {
+        if (!running) return false
         const nextContext = await client.load(repo, latestContext.pr.number)
         await hooks.onAcknowledge?.(nextContext)
         if (!nextContext.eligible) return false
         if (nextContext.event === latestContext.event) return true
-        if (!threadId) {
+        if (steer && !threadId) {
           pendingNotify = true
           return true
         }
@@ -226,37 +222,31 @@ export async function examine(
           nextFiles = await client.pages<FilePatch>(nextContext.path + "/files")
           await tree.update(nextContext.pr.head.sha, await client.getToken())
         }
-        await writePackets(nextContext, nextFiles, hideDiscussion)
+        await writePackets(nextContext, nextFiles, fresh)
         const text = steerMessage(
           { sha: latestContext.pr.head.sha, human: latestContext.human },
           { sha: nextContext.pr.head.sha, human: nextContext.human },
           tree.path,
           diffPacketPath,
         )
-        if (!text) {
-          latestContext = nextContext
-          latestFiles = nextFiles
-          return true
+        if (steer && threadId && text) {
+          const messageId = await steerThread(threadId, text)
+          if (!messageId) return false
+          steerMessageIds.push(messageId)
         }
-        const messageId = await steerThread(threadId, text)
-        if (!messageId) {
-          steerMissed = true
-          return false
-        }
-        steerMessageIds.push(messageId)
         latestContext = nextContext
         latestFiles = nextFiles
-        hooks.onSteered?.(nextContext, commitChanged ? `commit ${nextContext.pr.head.sha.slice(0, 7)}` : "comment")
+        if (text) hooks.onSteered?.(nextContext, commitChanged ? `commit ${nextContext.pr.head.sha.slice(0, 7)}` : "comment")
         return true
       }
 
-      const notify = (): Promise<boolean> => {
-        const next = updateChain.then(() => applyUpdate())
-        updateChain = next.catch(() => { steerMissed = true })
+      const notify = (steer = true): Promise<boolean> => {
+        const next = updateChain.then(() => applyUpdate(steer))
+        updateChain = next.catch(() => {})
         return next
       }
 
-      hooks.onRegisterSteer?.(notify)
+      hooks.onRegisterSteer?.(() => notify())
 
       const onDiscoveredThread = (discoveredId: string) => {
         threadId = discoveredId
@@ -299,24 +289,20 @@ export async function examine(
         if (stage1Only || !stage1.proceed) {
           running = false
           await updateChain
-          const steeredComplete = await steersDelivered(threadId)
-          return {
-            stage: "stage1",
-            round: stage1Round,
-            context: latestContext,
-            files: latestFiles,
-            stage1,
-            steeredComplete,
-          }
+          return { stage: "stage1", round: stage1Round, ...await seen(pickerId), stage1 }
         }
+        if (!preview) {
+          await notify(false).catch(error => console.error("Unable to refresh before Stage 2", context.pr.html_url, error))
+        }
+        turnStart = { context: latestContext, files: latestFiles }
+        steerMessageIds = []
       }
 
       await hooks.onStage?.("stage2")
-      hideDiscussion = fresh
       const stage2Second = (fresh || (isLargePr(latestFiles) && !hasMultiReview(latestContext.stage2Bodies)))
         ? pickSecondReviewer(reviewer, commits)
         : undefined
-      const { review, threadId: finishedThreadId } = await runStage2({
+      const { review, threadId: finalThreadId } = await runStage2({
         reviewer,
         second: stage2Second,
         title,
@@ -336,12 +322,10 @@ export async function examine(
       })
       running = false
       await updateChain
-      const finalThreadId = finishedThreadId ?? threadId
       savedThreads.pickerThreadId = finalThreadId
       if (review.leadThreadId && !fresh) savedThreads.stage2LeadThreadId = review.leadThreadId
       hooks.onThreads?.({ ...savedThreads })
 
-      const steeredComplete = await steersDelivered(finalThreadId)
       const screenshots = await uploadScreenshots(
         client,
         repo,
@@ -352,11 +336,9 @@ export async function examine(
       )
       return {
         stage: "stage2",
-        context: latestContext,
-        files: latestFiles,
+        ...await seen(finalThreadId),
         review,
         screenshots,
-        steeredComplete,
         second: stage2Second,
       }
     } finally {

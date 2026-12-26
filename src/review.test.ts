@@ -7,11 +7,13 @@ import {
   hasMultiReview,
   inferPriorReviewers,
   isLargePr,
+  isOutdated,
   needsFreshReview,
   needsStage1,
   payload,
   pickSecondReviewer,
   reviewerFromTags,
+  seenMarker,
   stage1CheckOutcome,
   stage1Payload,
   steerMessage,
@@ -96,6 +98,36 @@ test("Eyes acknowledge every new human comment and the invitation without reacti
     body: "<!-- reviewer:" + "a".repeat(64) + " -->",
   }
   expect(discussion(pr, [message, old, reply], [receipt], [inline], "smirea-reviewer").acknowledgements(start)).toEqual(["reply"])
+})
+
+test("A comment that arrived while a review ran still counts as new after that review is posted", () => {
+  const seen = { ...message, id: 2, updated_at: "2026-02-01T10:00:00Z", body: "Fixed" }
+  const missed = { ...message, id: 3, node_id: "missed", updated_at: "2026-02-01T10:00:05Z", body: "Is this right?" }
+  const review = (human: Message[]) => ({
+    ...message, id: 10, user: { login: "smirea-reviewer[bot]", type: "Bot" }, submitted_at: "2026-02-01T10:03:00Z",
+    body: "<!-- reviewer:" + "a".repeat(64) + " -->" + seenMarker(human),
+  })
+  const after = discussion(pr, [seen, missed], [review([seen])], [], "smirea-reviewer")
+  expect([...after.newCommentIds]).toEqual([missed.id])
+  expect(after.hasNewDiscussion).toBe(true)
+  expect(after.acknowledgements("")).toEqual(["missed"])
+  expect([...discussion(pr, [missed], [review([])], [], "smirea-reviewer").newCommentIds]).toEqual([missed.id])
+  expect(discussion(pr, [seen, missed], [review([seen, missed])], [], "smirea-reviewer").hasNewDiscussion).toBe(false)
+})
+
+test("A finished detailed review survives late comments, while a new commit or a late Stage 1 comment outdates it", () => {
+  const reviewed = discussion(pr, [message], [], [], "smirea-reviewer")
+  const later = { ...message, id: 2, body: "Fixed" }
+  const commented = { ...discussion(pr, [message, later], [], [], "smirea-reviewer"), pr }
+  const pushedPr = { ...pr, head: { sha: "def" } }
+  const pushed = { ...discussion(pushedPr, [message], [], [], "smirea-reviewer"), pr: pushedPr }
+  const target = { ...reviewed, pr }
+  expect(isOutdated("stage2", target, commented)).toBe(false)
+  expect(isOutdated("stage1", target, commented)).toBe(true)
+  for (const stage of ["stage1", "stage2"] as const) {
+    expect(isOutdated(stage, target, pushed)).toBe(true)
+    expect(isOutdated(stage, target, target)).toBe(false)
+  }
 })
 
 test("Answers are published only when there is new discussion since the last review", () => {

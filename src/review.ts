@@ -108,12 +108,29 @@ export interface Review {
 export const maxStage1Rounds = 2
 export const trusted = (role: string) => ["OWNER", "MEMBER", "COLLABORATOR"].includes(role)
 const receipt = /<!-- reviewer:(?:(stage1):)?([a-f0-9]{64}) -->/
+const seenUntil = /<!-- reviewer-seen:(\S*) -->/
+const timestamp = (m: Message) => m.updated_at ?? m.submitted_at ?? ""
 const effortKeys = new Set(["thought_level", "effort", "reasoningEffort", "reasoning_effort"])
 
 function mentionPattern(appSlug?: string) {
   if (!appSlug) return /(?<![\w@])@smirea(?:-ai)?(?![\w-])/i
   const escaped = appSlug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
   return new RegExp(`(?<![\\w@])@(?:smirea(?:-ai)?|${escaped}(?:\\[bot\\])?)(?![\\w-])`, "i")
+}
+
+// Records the newest human comment a review took into account, so one that arrived while it ran still counts as new.
+export function seenMarker(human: Message[]) {
+  return `\n<!-- reviewer-seen:${human.map(timestamp).sort().at(-1) ?? ""} -->`
+}
+
+// A late comment can wait for a follow-up review, but a new commit outdates the findings. So does a late comment in
+// Stage 1: it can change the request being judged, and Stage 1 only gets a limited number of rounds.
+export function isOutdated(
+  stage: "stage1" | "stage2" | undefined,
+  reviewed: { event: string, pr: Pull },
+  current: { event: string, pr: Pull },
+) {
+  return current.pr.head.sha !== reviewed.pr.head.sha || (stage !== "stage2" && current.event !== reviewed.event)
 }
 
 export function digest(value: unknown) {
@@ -251,7 +268,6 @@ export function discussion(pr: Pull, comments: Message[], reviews: Message[], in
   const ours = reviews.filter(r => ourLogins.has((r.user?.login ?? "").toLowerCase()) && receipt.test(r.body ?? ""))
   const ids = new Set(ours.map(r => r.id))
   const isOurs = (m: Message) => ours.includes(m) || ids.has(m.pull_request_review_id ?? -1)
-  const timestamp = (m: Message) => m.updated_at ?? m.submitted_at ?? ""
   const messages = [...comments, ...reviews, ...inline]
     .filter(m => m.body?.trim() && m.user && (isOurs(m) || m.user.type !== "Bot"))
     .sort((a, b) => timestamp(a).localeCompare(timestamp(b)))
@@ -261,7 +277,8 @@ export function discussion(pr: Pull, comments: Message[], reviews: Message[], in
   const enrolled = trusted(pr.author_association) || ours.length > 0 || human.some(invited)
   const latest = ours.toSorted((a, b) => timestamp(a).localeCompare(timestamp(b))).at(-1)
   const lastReview = latest && timestamp(latest)
-  const newCommentIds = new Set(human.filter(m => !lastReview || timestamp(m) > lastReview).map(m => m.id))
+  const lastSeen = latest?.body?.match(seenUntil)?.[1] ?? lastReview ?? ""
+  const newCommentIds = new Set(human.filter(m => timestamp(m) > lastSeen || !lastReview).map(m => m.id))
   const stage1Reviews = ours.filter(r => r.body!.match(receipt)?.[1] === "stage1")
   const stage2Reviews = ours.filter(r => r.body!.match(receipt)?.[1] !== "stage1")
   return {
@@ -277,7 +294,7 @@ export function discussion(pr: Pull, comments: Message[], reviews: Message[], in
     // On first discovery acknowledge the invitation and fresh comments, not older history.
     acknowledgements(started: string) {
       return human.filter(m =>
-        lastReview ? timestamp(m) > lastReview : timestamp(m) >= started || invited(m)
+        lastReview ? newCommentIds.has(m.id) : timestamp(m) >= started || invited(m)
       ).map(m => m.node_id)
     },
     event: digest([pr.html_url, pr.head.sha, human.map(m => [m.id, m.body, m.updated_at])]),
