@@ -514,7 +514,7 @@ export function steerMessage(
   }
   if (!parts.length) return undefined
   parts.push(
-    `The review packet at ${JSON.stringify(inputPath)} has been updated. Incorporate this into your current review and return your final review via the structured output tool.`,
+    `The review packet at ${JSON.stringify(inputPath)} has been updated. Work this into the review you are doing now, without starting over, and return it in the format you were already given.`,
   )
   return parts.join("\n\n")
 }

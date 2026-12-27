@@ -154,19 +154,46 @@ export async function steerThread(threadId: string, text: string): Promise<strin
     deliveryIntent: "steer",
     dispatchMode: { type: "steer_active", targetRunId: activeRun.id },
   })
-  await snoozeThread(threadId)
   return messageId
 }
 
+export type Steer = { threadId: string, messageId: string }
+
+// The picker is idle while its delegates work, so updates go straight to them. The lead can't take one before the picker
+// starts it, or while it waits for the second reviewer, so hold the update until the lead works again or the turn ends.
+export async function steerReviewers(
+  lead: Reviewer,
+  text: string,
+  turn: { over: boolean, pickerThreadId?: string },
+): Promise<Steer[] | undefined> {
+  for (; !turn.over; await Bun.sleep(1000)) {
+    if (!turn.pickerThreadId) continue
+    const { subagents } = await rpc<{
+      subagents: { childThreadId?: string, status: string, providerInstanceId: string, model?: string }[]
+    }>("orchestration.getThreadProjection", { threadId: turn.pickerThreadId })
+    const working = subagents.filter(agent => agent.childThreadId && ACTIVE_RUN_STATUSES.has(agent.status))
+    const leadThreadId = working
+      .findLast(agent => agent.providerInstanceId === lead.provider && agent.model === lead.model)?.childThreadId
+    if (!leadThreadId) continue
+    const messageId = await steerThread(leadThreadId, text)
+    if (!messageId) continue
+    const others = new Set(working.map(agent => agent.childThreadId!).filter(id => id !== leadThreadId))
+    const steers = await Promise.all([...others].map(async threadId => ({ threadId, messageId: await steerThread(threadId, text) })))
+    return [{ threadId: leadThreadId, messageId }, ...steers.filter((steer): steer is Steer => !!steer.messageId)]
+  }
+}
+
 // Verify every dispatched steer joined the active run rather than spilling into a separate run.
-export async function steerJoinedRun(threadId: string, messageIds: string[]): Promise<boolean> {
-  if (!messageIds.length) return true
-  const projection = await rpc<{ runs?: { userMessageId?: string }[] }>(
-    "orchestration.getThreadProjection",
-    { threadId },
-  )
-  const separate = new Set(projection.runs?.map(r => r.userMessageId).filter(Boolean))
-  return messageIds.every(id => !separate.has(id))
+export async function steersJoinedRun(steers: Steer[]): Promise<boolean> {
+  const joined = await Promise.all([...new Set(steers.map(steer => steer.threadId))].map(async threadId => {
+    const projection = await rpc<{ runs?: { userMessageId?: string }[] }>(
+      "orchestration.getThreadProjection",
+      { threadId },
+    )
+    const separate = new Set(projection.runs?.map(r => r.userMessageId).filter(Boolean))
+    return steers.every(steer => steer.threadId !== threadId || !separate.has(steer.messageId))
+  }))
+  return joined.every(Boolean)
 }
 
 // A resumed delegate wakes its original parent, even if a different picker sends the follow-up.
@@ -212,7 +239,7 @@ async function runPickerTurn<T>({
   const outputText = new Response(child.stdout).text()
   const errorText = new Response(child.stderr).text()
 
-  // --wait only emits the ID at completion. Find the new thread or run quickly, so live steers can reach it and it
+  // --wait only emits the ID at completion. Find the new thread or run quickly, so live steers can reach its delegates and it
   // doesn't sit in the active list.
   let grouped: string | undefined
   for (let attempt = 0; !grouped && attempt < 12; attempt++) {
@@ -357,8 +384,7 @@ Do NOT read the codebase or review the PR yourself. Your ONLY job is to delegate
 2. If sending to ${JSON.stringify(priorStage1ThreadId)} fails because that thread is unavailable, launch a fresh delegate_task (mode "async", role "review", title "Stage 1 · ${reviewer.model}") instead:
    target: ${targetJson(reviewer)}
    task: "Read ${leadBriefPath} and follow it."
-3. If a follow-up update steers you mid-turn with a new commit or human comment, forward the updated brief path (${leadBriefPath}) to the delegate via t3_thread_send after its current run settles.
-4. Once the delegate finishes, copy its JSON fields verbatim into t3_submit_output (never drop, weaken, or invent findings), setting leadThreadId to its threadId.`
+3. Once the delegate finishes, copy its JSON fields verbatim into t3_submit_output (never drop, weaken, or invent findings), setting leadThreadId to its threadId.`
     : `You are the PR review coordinator (picker thread) running Stage 1 (approach & scope gate) for ${title} at commit ${headSha}.
 Do NOT read the codebase or review the PR yourself. Your ONLY job is to delegate Stage 1 to the reviewer below and return the final Stage 1 result faithfully via t3_submit_output.
 1. Call orchestrator_capabilities once first (if you have not called it in this thread yet).
@@ -366,8 +392,7 @@ Do NOT read the codebase or review the PR yourself. Your ONLY job is to delegate
    target: ${targetJson(reviewer)}
    task: "Read ${leadBriefPath} and follow it."
    End your turn and wait for completion (do not poll).
-3. If a follow-up update steers you mid-turn with a new commit or human comment, forward the update to the delegate via t3_thread_send after its current run settles.
-4. Copy the delegate's final JSON fields verbatim into t3_submit_output (never drop, weaken, or invent findings), setting leadThreadId to its childThreadId.`
+3. Copy the delegate's final JSON fields verbatim into t3_submit_output (never drop, weaken, or invent findings), setting leadThreadId to its childThreadId.`
 
   try {
     const { output, threadId } = await runPickerTurn<Stage1Review>({
@@ -469,8 +494,7 @@ Do NOT read the codebase or review the PR yourself. Your ONLY job is to send thi
 2. If sending to ${JSON.stringify(priorStage2ThreadId)} fails because that thread is unavailable, launch a fresh delegate_task (mode "async", role "review", title "${delegateTitle(reviewer.model)}") instead:
    target: ${targetJson(reviewer)}
    task: "Read ${leadBriefPath} and follow it."
-3. If a follow-up update steers you mid-turn with a new commit or human comment, forward the updated brief (${leadBriefPath}) to the delegate via t3_thread_send after its current run settles.
-4. Copy the delegate's final JSON fields verbatim into t3_submit_output (never drop, weaken, or invent findings), setting leadThreadId to its threadId.`
+3. Copy the delegate's final JSON fields verbatim into t3_submit_output (never drop, weaken, or invent findings), setting leadThreadId to its threadId.`
     : `You are the PR review coordinator (picker thread) running ${fresh ? "a fresh Stage 2 review" : "Stage 2 (detailed code review)"} for ${title} at commit ${headSha}.
 Do NOT read the codebase or review the PR yourself. Your ONLY job is to delegate Stage 2 to the reviewer(s) below and return the final Stage 2 result faithfully via t3_submit_output.
 1. Call orchestrator_capabilities once first (if you have not called it in this thread yet).
@@ -488,8 +512,7 @@ ${second ? `3. If you wake up when only one delegate has finished while the othe
      "The second reviewer (${second.model}) completed its independent Stage 2 review in thread <secondThreadId>. Read <secondThreadId> with t3_thread_read (view \\"messages\\", maxCharsPerItem 20000), settle any verdict disagreements, confirm each finding only one of you has in ${worktree}, drop what doesn't hold, merge duplicates, set foundBy (\\"lead\\" | \\"second\\" | \\"both\\") on every finding and highLevelFinding, and reply with the single reconciled JSON object.${reconcileNote}"
      End your turn to wait for the lead to finish reconciling.
    - If the second delegate failed, ${discussionPath ? `send a quick turn to the lead's childThreadId asking it to read ${JSON.stringify(discussionPath)}, drop only findings settled there, and reply with its final JSON; ` : ""}submit the lead's result with secondReviewed false.
-5.` : "3."} If a follow-up update steers you mid-turn with a new commit or human comment, forward the update to the lead delegate via t3_thread_send after its current run settles.
-${second ? "6." : "4."} Copy the lead's final JSON fields verbatim into t3_submit_output (never drop, weaken, or invent findings), setting leadThreadId to the lead's childThreadId${second ? ", secondThreadId to the second's childThreadId (if it ran), and secondReviewed to true if reconciled or false if the second failed" : ""}.`
+5.` : "3."} Copy the lead's final JSON fields verbatim into t3_submit_output (never drop, weaken, or invent findings), setting leadThreadId to the lead's childThreadId${second ? ", secondThreadId to the second's childThreadId (if it ran), and secondReviewed to true if reconciled or false if the second failed" : ""}.`
 
   try {
     const { output, threadId } = await runPickerTurn<Review>({

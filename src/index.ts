@@ -28,9 +28,6 @@ import { appManifest, exchangeManifestCode, isAllowedAccount, parseWebhook, setu
 
 const MAX_CONCURRENT = 4
 const SYNC_INTERVAL_MS = 15 * 60_000
-// Authors push and then reply to each finding over the next seconds. Starting right away misses those replies, so wait
-// until a PR has been quiet this long.
-const QUIET_MS = 30_000
 const [command, ...restArgs] = Bun.argv.slice(2)
 const stage1Only = command === "preview" && restArgs.includes("--stage1")
 const url = command === "preview" ? restArgs.find(arg => !arg.startsWith("--")) : restArgs[0]
@@ -148,7 +145,6 @@ interface ReviewJob {
 
 const active = new Set<string>()
 const activeSteers = new Map<string, () => Promise<boolean>>()
-const settling = new Map<string, Timer>()
 const queued = new Map<string, ReviewJob>()
 const dirty = new Map<string, ReviewJob>()
 
@@ -176,19 +172,14 @@ function enqueueReview(job: ReviewJob) {
     }
     return
   }
-  clearTimeout(settling.get(prKey))
-  settling.set(prKey, setTimeout(() => {
-    settling.delete(prKey)
-    queued.set(prKey, job)
-    drain()
-  }, QUIET_MS))
+  queued.set(prKey, job)
+  drain()
 }
 
 function drain() {
   if (!app) return
   for (const [prKey, job] of queued) {
     if (active.size >= MAX_CONCURRENT) break
-    if (active.has(prKey)) continue
     queued.delete(prKey)
     active.add(prKey)
     const client = app.forInstallation(job.installationId, job.account)
@@ -402,7 +393,14 @@ async function processPull(client: GitHub, repo: string, number: number, job?: R
             if (!preview) savePrThreads(pr.html_url, nextThreads)
           },
           onAcknowledge: nextContext => acknowledge(client, nextContext),
-          onRegisterSteer: preview ? undefined : notify => activeSteers.set(prKey, notify),
+          onRegisterSteer: preview ? undefined : notify => {
+            activeSteers.set(prKey, notify)
+            // Pick up what arrived while this review was being prepared, instead of running a second one for it.
+            const missed = dirty.get(prKey)
+            if (!missed) return
+            dirty.delete(prKey)
+            enqueueReview(missed)
+          },
           onSteered: (nextContext, kind) => {
             log("Steered", nextContext.pr.html_url, reviewer.model, kind)
             if (!preview && nextContext.pr.head.sha !== checkSha) {
@@ -592,7 +590,7 @@ if (command === "setup") {
           configured: !!app,
           app: app?.slug ?? null,
           active: active.size,
-          queued: queued.size + settling.size,
+          queued: queued.size,
         })
       }
 

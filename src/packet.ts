@@ -16,7 +16,7 @@ import {
   type Stage1Review,
   type UploadedScreenshot,
 } from "./review"
-import { runStage1, runStage2, steerJoinedRun, steerThread } from "./t3"
+import { runStage1, runStage2, steerReviewers, steersJoinedRun, type Steer } from "./t3"
 import { checkout } from "./checkout"
 import type { Reviewer } from "../reviewers"
 
@@ -185,6 +185,7 @@ export async function examine(
   const shouldRunStage1 = !fresh && (stage1Only || (preview ? true : needsStage1(latestContext.stage1Rounds, latestContext.hasStage2Review)))
   const stage1Round = preview ? 1 : latestContext.stage1Rounds + 1
 
+  let turn: { over: boolean, pickerThreadId?: string } = { over: false }
   try {
     await Promise.all([
       writePackets(latestContext, latestFiles, fresh),
@@ -192,30 +193,22 @@ export async function examine(
     ])
     const tree = await checkout(repo, latestContext.pr, await client.getToken())
     try {
-      // Queue steers until this attempt confirms which picker it can use.
-      let threadId: string | undefined
-      let running = true
-      let pendingNotify = false
       let updateChain: Promise<unknown> = Promise.resolve()
       let turnStart = { context, files: latestFiles }
-      let steerMessageIds: string[] = []
+      let steers: Steer[] = []
 
-      // What the reviewer really saw. The picker sits idle while its reviewers work, so an update often can't reach
-      // it; latestContext only moves once one does, unless that update spilled into a separate run.
-      const seen = async (id: string) =>
-        await steerJoinedRun(id, steerMessageIds) ? { context: latestContext, files: latestFiles } : turnStart
+      // What the reviewer really saw. latestContext only moves once an update reaches it, unless that update spilled
+      // into a separate run because the reviewer was just finishing.
+      const seen = async () =>
+        await steersJoinedRun(steers) ? { context: latestContext, files: latestFiles } : turnStart
 
       // Between turns there is no run to steer; the next brief picks the update up from the packet.
       const applyUpdate = async (steer = true): Promise<boolean> => {
-        if (!running) return false
+        if (steer && turn.over) return false
         const nextContext = await client.load(repo, latestContext.pr.number)
         await hooks.onAcknowledge?.(nextContext)
         if (!nextContext.eligible) return false
         if (nextContext.event === latestContext.event) return true
-        if (steer && !threadId) {
-          pendingNotify = true
-          return true
-        }
         const commitChanged = nextContext.pr.head.sha !== latestContext.pr.head.sha
         let nextFiles = latestFiles
         if (commitChanged) {
@@ -229,10 +222,10 @@ export async function examine(
           tree.path,
           diffPacketPath,
         )
-        if (steer && threadId && text) {
-          const messageId = await steerThread(threadId, text)
-          if (!messageId) return false
-          steerMessageIds.push(messageId)
+        if (steer && text) {
+          const sent = await steerReviewers(reviewer, text, turn)
+          if (!sent) return false
+          steers.push(...sent)
         }
         latestContext = nextContext
         latestFiles = nextFiles
@@ -249,14 +242,10 @@ export async function examine(
       hooks.onRegisterSteer?.(() => notify())
 
       const onDiscoveredThread = (discoveredId: string) => {
-        threadId = discoveredId
+        turn.pickerThreadId = discoveredId
         if (savedThreads.pickerThreadId !== discoveredId) {
           savedThreads.pickerThreadId = discoveredId
           hooks.onThreads?.({ ...savedThreads })
-        }
-        if (pendingNotify && running) {
-          pendingNotify = false
-          void notify()
         }
       }
 
@@ -281,21 +270,21 @@ export async function examine(
           onThread: onDiscoveredThread,
         })
         startedPicker = true
-        threadId = pickerId
+        turn.over = true
         savedThreads.pickerThreadId = pickerId
         savedThreads.stage1LeadThreadId = stage1.leadThreadId
         hooks.onThreads?.({ ...savedThreads })
 
         if (stage1Only || !stage1.proceed) {
-          running = false
           await updateChain
-          return { stage: "stage1", round: stage1Round, ...await seen(pickerId), stage1 }
+          return { stage: "stage1", round: stage1Round, ...await seen(), stage1 }
         }
         if (!preview) {
           await notify(false).catch(error => console.error("Unable to refresh before Stage 2", context.pr.html_url, error))
         }
         turnStart = { context: latestContext, files: latestFiles }
-        steerMessageIds = []
+        steers = []
+        turn = { over: false, pickerThreadId: pickerId }
       }
 
       await hooks.onStage?.("stage2")
@@ -320,7 +309,7 @@ export async function examine(
         discussionPath: fresh ? discussionPath : undefined,
         onThread: onDiscoveredThread,
       })
-      running = false
+      turn.over = true
       await updateChain
       savedThreads.pickerThreadId = finalThreadId
       if (review.leadThreadId && !fresh) savedThreads.stage2LeadThreadId = review.leadThreadId
@@ -336,12 +325,13 @@ export async function examine(
       )
       return {
         stage: "stage2",
-        ...await seen(finalThreadId),
+        ...await seen(),
         review,
         screenshots,
         second: stage2Second,
       }
     } finally {
+      turn.over = true
       await tree.remove()
     }
   } finally {
